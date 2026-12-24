@@ -168,14 +168,137 @@ struct AXNode {
     }
 }
 
+// System Settings measures offscreen permission cells on demand. Walking the
+// whole outline can move the row under the pointer even for a read-only capture.
+struct SettingsPath {
+    // Siblings share navigation state only within their own split view.
+    private final class Split {
+        var privacySelected = false
+        var inDetail = false
+    }
+
+    private var split: Split?
+    private var roles: [String] = []
+    private var outerScrollArea: AXUIElement?
+
+    init?(bundleID: String?) {
+        guard bundleID == "com.apple.systempreferences" else { return nil }
+    }
+
+    mutating func enter(_ element: AXUIElement, role: String?) {
+        if role == "AXSplitGroup" {
+            split = Split()
+            roles = []
+            outerScrollArea = nil
+        } else if role == "AXSplitter", roles == ["AXSplitGroup"] {
+            split?.inDetail = true
+        } else if role == "AXScrollArea", outerScrollArea == nil {
+            outerScrollArea = element
+        }
+        roles.append(role ?? "")
+    }
+
+    // AXSelectedRows can be empty even when the sidebar row is selected.
+    // Check that row after its normal traversal, without probing any other cells.
+    func observeSidebarRow(_ row: AXUIElement, children: [AXNode]) {
+        guard let split, !split.inDetail,
+              roles.suffix(3) == ["AXScrollArea", "AXOutline", "AXRow"],
+              children.contains(where: { cell in
+                  cell.role == "AXCell" && cell.children.contains {
+                      $0.identifier == "com.apple.settings.PrivacySecurity.extension"
+                  }
+              }) else { return }
+        split.privacySelected = axBool(row, kAXSelectedAttribute as String) == true
+    }
+
+    func children(of element: AXUIElement, depth: Int, maxDepth: Int) -> [AXUIElement] {
+        if maxDepth > 0 && depth >= maxDepth { return [] }
+        guard let split, split.inDetail, split.privacySelected, let outerScrollArea else {
+            return axChildren(element)
+        }
+        if roles.suffix(4) == ["AXScrollArea", "AXGroup", "AXScrollArea", "AXOutline"] {
+            return privacyOutlineChildren(
+                element, in: outerScrollArea, inspectCells: maxDepth <= 0 || depth + 3 <= maxDepth
+            )
+        }
+        if roles.suffix(2) == ["AXScrollArea", "AXGroup"] {
+            return flatPrivacyChildren(axChildren(element), in: outerScrollArea)
+        }
+        return axChildren(element)
+    }
+}
+
+private func privacyOutlineChildren(
+    _ outline: AXUIElement, in scrollArea: AXUIElement, inspectCells: Bool
+) -> [AXUIElement] {
+    // Never fall back to the full table when the pane is empty or transitioning.
+    guard let candidates = axValue(outline, kAXVisibleRowsAttribute as String) as? [AXUIElement],
+          !candidates.isEmpty, let viewport = axFrame(scrollArea), !viewport.isEmpty else { return [] }
+    // AXVisibleRows can include preloaded rows above the outer scroll area's
+    // viewport. Clip before inspecting any cells, keeping partially visible rows.
+    let rows = candidates.filter { overlaps($0, viewport) }
+    guard inspectCells else { return rows }
+
+    // Inspect only visible cells. Some permissions have expandable app rows.
+    // A stale or not-yet-loaded row is not evidence of a different type of list.
+    var foundOtherContent = false
+    for row in rows {
+        for cell in axChildren(row) where axString(cell, kAXRoleAttribute as String) == "AXCell" {
+            let roles = Set(axChildren(cell).compactMap { axString($0, kAXRoleAttribute as String) })
+            if roles.isSuperset(of: ["AXStaticText", "AXCheckBox"])
+                || roles.isSuperset(of: ["AXHeading", "AXDisclosureTriangle"]) {
+                return rows
+            }
+            if !roles.isEmpty { foundOtherContent = true }
+        }
+    }
+    return foundOtherContent ? axChildren(outline) : rows
+}
+
+private func axFrame(_ element: AXUIElement) -> CGRect? {
+    guard let value = axValue(element, "AXFrame"), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var rect = CGRect.zero
+    guard AXValueGetValue(value as! AXValue, .cgRect, &rect) else { return nil }
+    return rect
+}
+
+private func overlaps(_ element: AXUIElement, _ viewport: CGRect) -> Bool {
+    guard let frame = axFrame(element) else { return false }
+    return !frame.intersection(viewport).isEmpty
+}
+
+// Some panes (e.g. Microphone) expose a description followed by title/switch
+// pairs directly in the scroll area, with no AXRows or AXVisibleChildren.
+private func flatPrivacyChildren(_ children: [AXUIElement], in scrollArea: AXUIElement) -> [AXUIElement] {
+    guard children.count >= 3, children.count % 2 == 1,
+          axString(children[0], kAXRoleAttribute as String) == "AXStaticText",
+          let viewport = axFrame(scrollArea), !viewport.isEmpty else { return children }
+    var visible = [children[0]]
+    for i in stride(from: 1, to: children.count, by: 2) {
+        let text = children[i], toggle = children[i + 1]
+        guard axString(text, kAXRoleAttribute as String) == "AXStaticText",
+              axString(toggle, kAXRoleAttribute as String) == "AXCheckBox" else { return children }
+        // Offscreen controls need only role and geometry, never their app identifiers or text.
+        guard overlaps(text, viewport) || overlaps(toggle, viewport) else { continue }
+        guard let id = axString(text, kAXIdentifierAttribute as String), id.hasSuffix("_Title"),
+              axString(toggle, kAXIdentifierAttribute as String) == id.dropLast("_Title".count) + "_Toggle"
+        else { return children }
+        visible += [text, toggle]
+    }
+    return visible
+}
+
 func traverseElement(
     _ element: AXUIElement,
     depth: Int,
-    config: Config
+    config: Config,
+    settings: SettingsPath?
 ) -> AXNode? {
     if config.maxDepth > 0 && depth > config.maxDepth { return nil }
 
     let role = axString(element, kAXRoleAttribute as String)
+    var settings = settings
+    settings?.enter(element, role: role)
 
     // Drop visual chrome roles entirely in filtered mode.
     if !config.raw, let role = role, dropRoles.contains(role) {
@@ -230,12 +353,16 @@ func traverseElement(
     }
 
     // Recursively process children
-    let childElements = axChildren(element)
+    let childElements = settings?.children(of: element, depth: depth, maxDepth: config.maxDepth)
+        ?? axChildren(element)
     var childNodes: [AXNode] = []
     for child in childElements {
-        if let node = traverseElement(child, depth: depth + 1, config: config) {
+        if let node = traverseElement(child, depth: depth + 1, config: config, settings: settings) {
             childNodes.append(node)
         }
+    }
+    if role == "AXRow" {
+        settings?.observeSidebarRow(element, children: childNodes)
     }
 
     let hasText = title != nil || value != nil
@@ -329,7 +456,7 @@ func traverseElement(
 // MARK: - Window Processing
 
 /// Process a window with full element traversal.
-func processWindow(_ window: AXUIElement, config: Config) -> [String: Any]? {
+func processWindow(_ window: AXUIElement, bundleID: String?, config: Config) -> [String: Any]? {
     let title = axString(window, kAXTitleAttribute as String) ?? ""
     let focused = axBool(window, kAXFocusedAttribute as String) ?? false
     let subrole = axString(window, kAXSubroleAttribute as String)?
@@ -341,9 +468,10 @@ func processWindow(_ window: AXUIElement, config: Config) -> [String: Any]? {
 
     let children = axChildren(window)
     var elements: [[String: Any]] = []
+    let settings = SettingsPath(bundleID: bundleID)
 
     for child in children {
-        if let node = traverseElement(child, depth: 2, config: config),
+        if let node = traverseElement(child, depth: 2, config: config, settings: settings),
            let dict = node.toDict()
         {
             elements.append(dict)
@@ -409,7 +537,7 @@ func processApp(pid: pid_t, name: String, bundleID: String?, isFrontmost: Bool, 
                 continue
             }
 
-            if var dict = processWindow(child, config: config) {
+            if var dict = processWindow(child, bundleID: bundleID, config: config) {
                 if isFocusedWindow {
                     dict["focused"] = true
                     foundFocused = true
@@ -424,7 +552,7 @@ func processApp(pid: pid_t, name: String, bundleID: String?, isFrontmost: Bool, 
             for child in children {
                 let role = axString(child, kAXRoleAttribute as String)
                 guard role == "AXWindow" else { continue }
-                if let dict = processWindow(child, config: config) {
+                if let dict = processWindow(child, bundleID: bundleID, config: config) {
                     windowDicts.append(dict)
                     break  // just take the first one
                 }
@@ -604,4 +732,6 @@ func main() {
     }
 }
 
+#if !TESTING
 main()
+#endif
