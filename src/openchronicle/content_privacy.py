@@ -18,12 +18,16 @@ import sqlite3
 import stat
 import threading
 import time
+import unicodedata
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import paths
+from . import paths, privacy_audit, privacy_boundaries
 
 POLICY_VERSION = "content-privacy-v1"
+MODEL_REVISION = "7ffa9a043d54d1be65afb281eddf0ffbe629385b"
+WIRE_PROTOCOL = "opf-spans-v1"
 LABELS = frozenset({"account_number", "private_address", "private_email", "private_person",
                     "private_phone", "private_url", "private_date", "secret"})
 IMAGE_KEYS = frozenset({"screenshot", "screenshots", "image_base64", "screenshot_b64",
@@ -35,7 +39,8 @@ PLACEHOLDER_RE = re.compile(ALIAS_RE.pattern + r"|\[SECRET\]")
 _VAULT_LOCK = threading.RLock()
 _SYSTEM_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+Z-]+)?|\d{2}:\d{2}(?::\d{2})?")
 _TIME_KEYS = {"timestamp", "created", "updated", "time", "start_time", "end_time"}
-_SECRET_KEY = re.compile(r"(?i)(?:password|passwd|pwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|secret|token|authorization|session[_ -]?(?:id|token)|private[_ -]?key|recovery[_ -]?code|cvv|pin|cookie|密码|密钥|令牌|恢复码|验证码)")
+_SECRET_NAME = r"(?:(?:[A-Za-z][A-Za-z0-9]{0,63}[_ .-]){0,4}(?:password|passwd|pwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|secret|token|authorization|session[_ -]?(?:id|token)|private[_ -]?key|recovery[_ -]?code|cvv|pin|cookie)|密码|密钥|令牌|恢复码|验证码)"
+_SECRET_KEY = re.compile(r"(?i)" + _SECRET_NAME)
 _NUMBER_KEY = re.compile(r"(?i)(?:.*(?:phone|mobile|account|bank|card|password|secret|token).*|身份证|银行卡|手机号)")
 _STRUCTURAL_KEYS = frozenset(["timestamp", "schema_version", "trigger", "event_type", "app", "app_name", "bundle_id", "title", "window_title", "window_meta", "focused_element", "role", "subrole", "identifier", "value", "is_editable", "value_length", "visible_text", "url", "ax_unavailable", "ax_skipped", "content_privacy", "policy", "images_omitted", "path", "description", "tags", "status", "entry_count", "created", "updated", "entries", "count", "query", "results", "content", "rank", "superseded_by", "body", "file", "file_stem", "focused_role", "focused_value", "focused_value_preview", "screenshot_stripped", "start_time", "end_time", "time", "timezone", "summary", "sub_tasks", "apps_used", "capture_count", "top_k", "limit", "since", "until", "tail_n", "include_superseded", "paths", "prefix_filter", "id", "old_entry_id", "new_id", "new_content", "reason", "name", "ok", "error", "retryable", "recent_captures_headline", "recent_captures_fulltext", "recent_timeline_blocks", "schema"])
 
@@ -51,6 +56,7 @@ class PrivacyBlocked(RuntimeError):
         allowed = {"inspection_failed", "detector_unavailable", "invalid_response",
                    "payload_too_large", "unsupported_payload", "image_not_inspected",
                    "vault_unavailable", "invalid_configuration"}
+        allowed.update({"detector_busy", "inspection_timeout", "scope_unavailable", "scope_changed"})
         self.code = code if code in allowed else "inspection_failed"
         super().__init__(f"content privacy blocked: {self.code}")
 
@@ -80,7 +86,7 @@ def _timeout(cfg: Any = None) -> float:
     return float(value)
 
 
-def _rpc(payload: dict, timeout: float) -> dict:
+def _rpc(payload: dict, timeout: float, cfg: Any = None) -> dict:
     try:
         target = socket_path()
         info = target.lstat()
@@ -210,6 +216,68 @@ def restore_handles(value: str) -> str:
         raise PrivacyBlocked("vault_unavailable") from None
 
 
+def restore_for_local_display(value: str) -> tuple[str, int, int]:
+    """Decode one explicitly selected local view, without changing stored text.
+
+    Never call from model, capture, persistence or MCP output paths. Secrets
+    have no mappings; a final credential scan also protects older bad labels.
+    """
+    if not isinstance(value, str) or len(value) > MAX_CHARS:
+        raise PrivacyBlocked("payload_too_large")
+    if not ALIAS_RE.search(value):
+        return value, 0, 0
+    restored = missing = 0
+    try:
+        with _VAULT_LOCK:
+            conn, cipher, key = _vault()
+            try:
+                cache = {}
+                parts, position, size = [], 0, 0
+                for match in ALIAS_RE.finditer(value):
+                    alias = match[0]
+                    if alias not in cache:
+                        row = conn.execute("SELECT value FROM aliases WHERE alias=?", (alias,)).fetchone()
+                        original = cipher.decrypt(row[0]).decode() if row else None
+                        if original is not None:
+                            label = alias[1:-1].rsplit("_", 1)[0].lower()
+                            digest = hmac.new(key, (label + "\0" + original).encode(), hashlib.sha256).hexdigest()[:20]
+                            if alias != f"[{label.upper()}_{digest}]":
+                                raise ValueError("invalid alias mapping")
+                        cache[alias] = original
+                    original = cache[alias]
+                    replacement = original if original is not None else alias
+                    prefix = value[position:match.start()]
+                    size += len(prefix) + len(replacement)
+                    if size > MAX_CHARS:
+                        raise PrivacyBlocked("payload_too_large")
+                    parts.extend((prefix, replacement))
+                    position = match.end()
+                    restored += original is not None
+                    missing += original is None
+                if size + len(value) - position > MAX_CHARS:
+                    raise PrivacyBlocked("payload_too_large")
+                parts.append(value[position:])
+                result = "".join(parts)
+            finally:
+                conn.close()
+        spans = []
+        protected = [(m.start(), m.end()) for m in PLACEHOLDER_RE.finditer(result)]
+        for start, end, label in sorted(rule_spans(result)):
+            if label != "secret" or any(a <= start and end <= b for a, b in protected):
+                continue
+            if spans and start <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(end, spans[-1][1]))
+            else:
+                spans.append((start, end))
+        for start, end in reversed(spans):
+            result = result[:start] + "[SECRET]" + result[end:]
+        return result, restored, missing
+    except PrivacyBlocked:
+        raise
+    except Exception:
+        raise PrivacyBlocked("vault_unavailable") from None
+
+
 def query_variants(query: str) -> list[str]:
     """Search both legacy originals and newly pseudonymized local records."""
     original = restore_handles(query)
@@ -234,17 +302,60 @@ def query_variants(query: str) -> list[str]:
         raise PrivacyBlocked("vault_unavailable") from None
 
 
+def resolve_memory_path(value: str) -> str:
+    """Prefer a literal pseudonymous file; fall back to existing legacy names."""
+    from .store import files
+    for candidate in query_variants(value):
+        try:
+            if files.memory_path(candidate).exists():
+                return candidate
+        except ValueError:
+            continue
+    return value
+
+
+def memory_path_patterns(patterns: list[str] | None) -> list[str] | None:
+    if patterns is None:
+        return None
+    from .store import files
+    result = []
+    for pattern in patterns:
+        resolved = resolve_memory_path(pattern)
+        candidates = [resolved] if files.memory_path(resolved).exists() else query_variants(pattern)
+        for candidate in candidates:
+            # SQLite GLOB treats '[' as a character class. Opaque aliases are
+            # literal file handles, while caller-supplied '*' patterns remain.
+            result.append(ALIAS_RE.sub(lambda m: "[[]" + m[0][1:], candidate))
+    return list(dict.fromkeys(result))
+
+
+def matches_lookup(value: str, selector: str) -> bool:
+    """Local substring matching across both stored aliases and legacy values."""
+    return any(variant.lower() in value.lower() for variant in query_variants(selector))
+
+
+def _canonical_key(key: str) -> str:
+    return unicodedata.normalize("NFKC", "".join(c for c in key if unicodedata.category(c) != "Cf"))
+
+
+_SECRET_ASSIGN = r'''(?:["']?(?:\b''' + _SECRET_NAME + r'''|密码|密钥|令牌|恢复码|验证码)["']?)\s*[:=：]\s*'''
 _SECRET_PATTERNS = (
     (re.compile(r"-----BEGIN (?:[A-Z ]*PRIVATE KEY)-----[\s\S]*?-----END (?:[A-Z ]*PRIVATE KEY)-----"), 0),
     (re.compile(r"\b(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[A-Z0-9]{16})\b"), 0),
     (re.compile(r"(?i)\b(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+([A-Za-z0-9._~+/-]{8,}=*)"), 1),
-    (re.compile(r'''(?ix)(?:["']?\b(?:password|passwd|pwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|session[_ -]?(?:id|token)|cookie)["']?|密码|密钥|令牌|恢复码|验证码)\s*[:=：]\s*["']?([^\s"'`,;&<>}\]]{3,})'''), 1),
-    (re.compile(r"(?i)[?&#](?:token|access_token|refresh_token|api_key|password|secret|session|code)=([^&#\s]+)"), 1),
-    (re.compile(r"(?i)https?://([^/@\s]+:[^/@\s]+)@"), 1),
+    # Quoted values may contain spaces, escapes, semicolons or newlines.
+    (re.compile(r'(?i)' + _SECRET_ASSIGN + r'"((?:\\.|[^"\\])+)"'), 1),
+    (re.compile(r"(?i)" + _SECRET_ASSIGN + r"'((?:\\.|[^'\\])+)'") , 1),
+    (re.compile(r'''(?i)''' + _SECRET_ASSIGN + r'''["']?([^\s"'`,;&<>}\]]{1,})'''), 1),
+    (re.compile(r"(?i)\b(?:set-cookie|cookie)\s*:\s*([^\r\n]+)"), 1),
+    (re.compile(r"(?i)[?&#](?:token|access_token|refresh_token|api_key|key|password|secret|session|code|sig|signature|auth|jwt|x-amz-(?:signature|credential|security-token)|x-goog-(?:signature|credential))=([^&#\s]+)"), 1),
+    # Credentials in database/Redis/SSH URLs need the same treatment as HTTPS.
+    (re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://([^/@\s]*:[^/\s?#]+)@"), 1),
 )
 _EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w.-])")
-_PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d{9}(?!\d)")
-_PERSON_FILE = re.compile(r"\bperson-([^/\n\r:]+?)\.md\b")
+_PHONE = re.compile(r"(?<!\d)(?:\+?86[ -]?)?1[3-9]\d(?:[ \-‐‑‒–—]?\d){8}(?!\d)")
+_PERSON_FILE = re.compile(r"\bperson-([^/\n\r:*?\[\]{}<>]+?)\.md\b")
+_DOCUMENT_URL = re.compile(r'''(?i)https?://(?:docs\.google\.com/(?:document|spreadsheets|presentation|forms)/d/(?:e/)?|drive\.google\.com/file/d/)[A-Za-z0-9_-]{10,}(?:[^\s<>"'，。；！？]*)''')
 
 
 def _literal_pattern(value: str):
@@ -275,33 +386,77 @@ def _known_spans(text: str) -> list[tuple[int, int, str]]:
 
 
 def rule_spans(text: str) -> list[tuple[int, int, str]]:
-    spans = [(m.start(group), m.end(group), "secret") for pattern, group in _SECRET_PATTERNS for m in pattern.finditer(text)]
-    spans.extend((m.start(), m.end(), "private_email") for m in _EMAIL.finditer(text))
-    spans.extend((m.start(), m.end(), "private_phone") for m in _PHONE.finditer(text))
-    spans.extend((m.start(1), m.end(1), "private_person") for m in _PERSON_FILE.finditer(text))
-    return spans
+    # Match compatibility forms and invisible formatting without changing the
+    # original text or its offsets. One original character may expand to many.
+    normalized, positions = [], []
+    for index, char in enumerate(text):
+        if unicodedata.category(char) == "Cf":
+            continue
+        value = unicodedata.normalize("NFKC", char)
+        normalized.append(value)
+        positions.extend([index] * len(value))
+    inspected = "".join(normalized)
+    spans = [(m.start(group), m.end(group), "secret") for pattern, group in _SECRET_PATTERNS for m in pattern.finditer(inspected)]
+    spans.extend((m.start(), m.end(), "private_email") for m in _EMAIL.finditer(inspected))
+    spans.extend((m.start(), m.end(), "private_phone") for m in _PHONE.finditer(inspected))
+    spans.extend((m.start(1), m.end(1), "private_person") for m in _PERSON_FILE.finditer(inspected))
+    spans.extend((m.start(), m.end(), "private_url") for m in _DOCUMENT_URL.finditer(inspected))
+    return [(positions[a], positions[b - 1] + 1, label) for a, b, label in spans if a < b]
 
 
-def _detect(text: str, timeout: float) -> list[tuple[int, int, str]]:
+def _detect(text: str, timeout: float, cfg: Any = None, *,
+            forced: list | None = None, local_only: bool = False, scope=None) -> list[tuple[int, int, str]]:
+    from . import privacy_scope
+    scope = scope or privacy_scope.load()
     if len(text) > MAX_CHARS:
         raise PrivacyBlocked("payload_too_large")
     # Opaque aliases are already inspected. Hide their token-like spelling from
     # the detector while preserving every character offset and line boundary.
-    model_text = PLACEHOLDER_RE.sub(lambda m: " " * len(m[0]), text)
-    response = _rpc({"op": "detect", "text": model_text}, timeout)
-    if response.get("sha256") != hashlib.sha256(model_text.encode()).hexdigest():
-        raise PrivacyBlocked("invalid_response")
-    rows = response.get("spans")
-    if not isinstance(rows, list) or len(rows) > len(text):
-        raise PrivacyBlocked("invalid_response")
-    spans = rule_spans(text) + _known_spans(text)
-    for row in rows:
-        if (not isinstance(row, dict) or set(row) != {"start", "end", "label"}
-                or type(row["start"]) is not int or type(row["end"]) is not int
-                or not 0 <= row["start"] < row["end"] <= len(text)
-                or row["label"] not in LABELS):
+    deadline = time.monotonic() + timeout
+    household_spans = scope.extra_spans(text)
+    anchors = scope.person_anchors(text, household_spans)
+    coarse = rule_spans(text) + _known_spans(text)
+    if not local_only:
+        # Old guessed name spans cannot override an exact registered boundary.
+        # Remaining text is still untrusted and MUST pass the model below.
+        coarse = privacy_boundaries.narrow_coarse_people(coarse, anchors)
+    spans = coarse + (forced or []) + household_spans
+    # Propagate local detections BEFORE transport, including credential values
+    # copied into a field with no identifying key. Keep Unicode codepoint offsets.
+    for value, label in {(text[a:b], label) for a, b, label in spans if b > a}:
+        spans.extend((m.start(), m.end(), label) for m in _literal_pattern(value).finditer(text))
+    chars = list(PLACEHOLDER_RE.sub(lambda m: " " * len(m[0]), text))
+    for start, end, _ in spans:
+        chars[start:end] = [c if c in "\r\n" else " " for c in text[start:end]]
+    model_text = "".join(chars)
+    metrics = []
+    def inspect(value):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PrivacyBlocked("inspection_timeout")
+        response = _rpc({"op": "detect", "text": value}, remaining, cfg)
+        if not isinstance(response, dict) or response.get("sha256") != hashlib.sha256(value.encode()).hexdigest():
             raise PrivacyBlocked("invalid_response")
-        spans.append((row["start"], row["end"], row["label"]))
+        rows = response.get("spans")
+        if not isinstance(rows, list) or len(rows) > len(value):
+            raise PrivacyBlocked("invalid_response")
+        result = []
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"start", "end", "label"}
+                    or type(row["start"]) is not int or type(row["end"]) is not int
+                    or not 0 <= row["start"] < row["end"] <= len(value)
+                    or row["label"] not in LABELS):
+                raise PrivacyBlocked("invalid_response")
+            result.append((row["start"], row["end"], row["label"]))
+        metrics.append((response.get("elapsed_ms"), response.get("cache_hit")))
+        return result
+    if not local_only:
+        detected = inspect(model_text)
+        spans.extend(privacy_boundaries.review_crossing_people(model_text, detected, anchors, inspect))
+        durations, hits = zip(*metrics, strict=True)
+        server_ms = sum(durations) if all(type(v) in (int, float) and math.isfinite(v) for v in durations) else None
+        cache_hit = all(hits) if all(type(v) is bool for v in hits) else None
+        privacy_audit.annotate(server_ms=server_ms, cache_hit=cache_hit)
     # A value recognized in one field must not leak in a less informative
     # duplicate field in this very same request. Secrets stay memory-only.
     recognized = {(text[a:b], label) for a, b, label in spans
@@ -318,18 +473,27 @@ def _detect(text: str, timeout: float) -> list[tuple[int, int, str]]:
             merged.append((a, max(b, end), "secret" if "secret" in (prev, label) else prev))
         else:
             merged.append((start, end, label))
-    return merged
+    return scope.select(text, merged, household_spans)
 
 
-def sanitize_payload(payload: Any, cfg: Any = None) -> Any:
+def sanitize_payload(payload: Any, cfg: Any = None, *, _local_only: bool = False) -> Any:
     """Produce a new safe JSON value. Enabled failures never return the input."""
     if not enabled(cfg):
         return payload
+    with privacy_audit.check(local_only=_local_only):
+        return _sanitize_payload(payload, cfg, _local_only=_local_only)
+
+
+def _sanitize_payload(payload: Any, cfg: Any, *, _local_only: bool) -> Any:
     try:
+        from . import privacy_scope
+        scope = privacy_scope.load()
+        payload = scope.expand_confirmed(payload, reinspect_people=not _local_only)
         leaves: dict[str, set[str]] = {}
         def system_time(key, value):
             return key in _TIME_KEYS and isinstance(value, str) and _SYSTEM_TIME.fullmatch(value)
         def collect(value, key="text"):
+            key = _canonical_key(key)
             if isinstance(value, str):
                 if value:
                     leaves.setdefault(value, set()).add(key)
@@ -353,14 +517,20 @@ def sanitize_payload(payload: Any, cfg: Any = None) -> Any:
         slices = []
         chunks = []
         cursor = 0
+        forced = []
         for text, keys in leaves.items():
             prefix = " / ".join(sorted(keys)) + ": "
             chunks.append(prefix + text)
             left = cursor + len(prefix)
             slices.append((text, left, left + len(text)))
+            if any(_SECRET_KEY.fullmatch(key) for key in keys) and not PLACEHOLDER_RE.fullmatch(text):
+                forced.append((left, left + len(text), "secret"))
             cursor += len(prefix) + len(text) + 2
         combined = "\n\n".join(chunks)
-        spans = _detect(combined, _timeout(cfg)) if combined else []
+        privacy_audit.annotate(chars=len(combined))
+        spans = _detect(combined, _timeout(cfg), cfg, forced=forced,
+                        local_only=_local_only, scope=scope) if combined else []
+        privacy_audit.annotate(labels=dict(Counter(label for _, _, label in spans)))
         replacements = {}
         for text, left, right in slices:
             if any(_SECRET_KEY.fullmatch(key) for key in leaves[text]) and not PLACEHOLDER_RE.fullmatch(text):
@@ -377,6 +547,7 @@ def sanitize_payload(payload: Any, cfg: Any = None) -> Any:
             parts.append(text[pos:])
             replacements[text] = "".join(parts)
         def rebuild(value, key="text"):
+            key = _canonical_key(key)
             if isinstance(value, str):
                 return replacements.get(value, value)
             if isinstance(value, list):
@@ -398,7 +569,10 @@ def sanitize_payload(payload: Any, cfg: Any = None) -> Any:
                 return value if safe == str(value) else safe
             return value
         result = rebuild(payload)
-        _record_state("ready", len(spans))
+        if privacy_scope.load().revision != scope.revision:
+            raise PrivacyBlocked("scope_changed")
+        if not _local_only:
+            _record_state("ready", len(spans))
         return result
     except PrivacyBlocked as exc:
         _record_state(exc.code)
@@ -408,25 +582,40 @@ def sanitize_payload(payload: Any, cfg: Any = None) -> Any:
         raise PrivacyBlocked() from None
 
 
-def sanitize_capture(payload: dict, cfg: Any) -> dict:
-    if not enabled(cfg):
-        return payload
-    if isinstance(payload, InspectedCapture):
-        return payload
-    # The full raw AX tree is a duplicate, unbounded source of hidden text. Keep
-    # only the inspected S1 projection. Images need their own pixel inspection.
-    projected = {k: v for k, v in payload.items() if k not in {"ax_tree", "ax_metadata"}}
+def capture_projection(payload: dict) -> dict:
+    projected = {k: v for k, v in payload.items()
+                 if k not in {"ax_tree", "ax_metadata"} and k not in IMAGE_KEYS}
     if projected.get("visible_text") is None and payload.get("ax_tree"):
         from .capture.ax_models import ax_tree_to_markdown
         projected["visible_text"] = ax_tree_to_markdown(payload["ax_tree"])
-    result = sanitize_payload(projected, cfg)
+    return projected
+
+
+def sanitize_capture(payload: dict, cfg: Any) -> dict:
+    if not enabled(cfg):
+        return payload
+    from . import privacy_scope
+    revision = privacy_scope.load().revision
+    if isinstance(payload, InspectedCapture) and getattr(payload, "_scope_revision", None) == revision:
+        return payload
+    # The full raw AX tree is a duplicate, unbounded source of hidden text. Keep
+    # only the inspected S1 projection. Images need their own pixel inspection.
+    projected = capture_projection(payload)
+    with privacy_audit.scope("capture", "storage"):
+        result = sanitize_payload(projected, cfg)
     result["content_privacy"] = {"policy": POLICY_VERSION, "images_omitted": True}
-    return InspectedCapture(result)
+    if privacy_scope.load().revision != revision:
+        raise PrivacyBlocked("scope_changed")
+    inspected = InspectedCapture(result)
+    inspected._scope_revision = revision
+    return inspected
 
 
 def sanitize_messages(messages: list[dict], cfg: Any) -> list[dict]:
     if not enabled(cfg):
         return messages
+    from . import privacy_scope
+    revision = privacy_scope.load().revision
     safe = copy.deepcopy(messages)
     for message in safe:
         content = message.get("content")
@@ -444,12 +633,16 @@ def sanitize_messages(messages: list[dict], cfg: Any) -> list[dict]:
                 except (ValueError, TypeError):
                     raise PrivacyBlocked("unsupported_payload") from None
                 function["arguments"] = json.dumps(sanitize_payload(parsed, cfg), ensure_ascii=False)
+    if privacy_scope.load().revision != revision:
+        raise PrivacyBlocked("scope_changed")
     return safe
 
 
 def sanitize_response(response: Any, cfg: Any) -> Any:
     if not enabled(cfg):
         return response
+    from . import privacy_scope
+    revision = privacy_scope.load().revision
     for choice in response.choices:
         msg = choice.message
         if msg.content:
@@ -464,4 +657,6 @@ def sanitize_response(response: Any, cfg: Any) -> Any:
         for call in msg.tool_calls or []:
             call.function.arguments = json.dumps(
                 sanitize_payload(json.loads(call.function.arguments), cfg), ensure_ascii=False)
+    if privacy_scope.load().revision != revision:
+        raise PrivacyBlocked("scope_changed")
     return response

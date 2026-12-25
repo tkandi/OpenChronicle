@@ -60,7 +60,7 @@ def _read_memory(
     tags: list[str] | None = None,
     tail_n: int | None = None,
 ) -> dict[str, Any]:
-    path = content_privacy.restore_handles(path)
+    path = content_privacy.resolve_memory_path(path)
     p = files_mod.memory_path(path)
     if not p.exists():
         return {"error": f"file not found: {path}"}
@@ -71,7 +71,7 @@ def _read_memory(
     if until is not None:
         entries = [e for e in entries if e.timestamp <= until]
     if tags:
-        tagset = set(tags)
+        tagset = {v for tag in tags for v in content_privacy.query_variants(tag)}
         entries = [e for e in entries if tagset.intersection(e.tags)]
     if tail_n is not None and tail_n > 0:
         entries = entries[-tail_n:]
@@ -105,6 +105,7 @@ def _search(
     top_k: int = 5,
     include_superseded: bool = False,
 ) -> dict[str, Any]:
+    paths = content_privacy.memory_path_patterns(paths)
     found = {}
     for variant in content_privacy.query_variants(query):
         for hit in fts.search(
@@ -332,7 +333,10 @@ def build_server(cfg: Config | None = None):
         def wrapped(*args, **kwargs):
             try:
                 if content_privacy.enabled(cfg):
-                    kwargs = {k: restore_lookup(v) for k, v in kwargs.items()}
+                    # Identity-bearing selectors must search literal aliases
+                    # and legacy values; globally restoring them loses new data.
+                    kwargs = {k: restore_lookup(v) if k in {"at", "since", "until"} else v
+                              for k, v in kwargs.items()}
                     if "include_screenshot" in kwargs:
                         kwargs["include_screenshot"] = False
                 result = fn(*args, **kwargs)

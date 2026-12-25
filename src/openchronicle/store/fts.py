@@ -404,8 +404,10 @@ def search_captures(
         clauses.append("c.timestamp <= ?")
         args.append(until)
     if app_name:
-        clauses.append("LOWER(c.app_name) LIKE ?")
-        args.append(f"%{app_name.lower()}%")
+        from .. import content_privacy
+        variants = content_privacy.query_variants(app_name)
+        clauses.append("(" + " OR ".join("LOWER(c.app_name) LIKE ?" for _ in variants) + ")")
+        args.extend(f"%{variant.lower()}%" for variant in variants)
     sql = (
         "SELECT c.id, c.timestamp, c.app_name, c.bundle_id, c.window_title, "
         "       c.focused_role, c.focused_value, c.url, "
@@ -453,8 +455,10 @@ def recent_captures(
         clauses.append("timestamp <= ?")
         args.append(until)
     if app_name:
-        clauses.append("LOWER(app_name) LIKE ?")
-        args.append(f"%{app_name.lower()}%")
+        from .. import content_privacy
+        variants = content_privacy.query_variants(app_name)
+        clauses.append("(" + " OR ".join("LOWER(app_name) LIKE ?" for _ in variants) + ")")
+        args.extend(f"%{variant.lower()}%" for variant in variants)
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     sql = (
         "SELECT id, timestamp, app_name, bundle_id, window_title, "

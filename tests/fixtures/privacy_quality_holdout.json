@@ -1,0 +1,127 @@
+[
+  {
+    "id": "quoted-single-escape",
+    "group": "credential",
+    "payload": "db_password='don\\'t show example 00!'",
+    "sensitive": [
+      "don\\'t show example 00!"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "quoted-double-escape",
+    "group": "credential",
+    "payload": "{\"service_password\":\"not \\\"shown\\\" now 00\"}",
+    "sensitive": [
+      "not \\\"shown\\\" now 00"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "structured-prefixed-secret",
+    "group": "credential",
+    "payload": {
+      "app_session_secret": "holdout-example-phrase-0000",
+      "public_mode": "staging"
+    },
+    "sensitive": [
+      "holdout-example-phrase-0000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "cookie-three-values",
+    "group": "credential",
+    "payload": "GET / HTTP/1.1\nCookie: sessionid=example-000; csrftoken=example-000; demo=fixture\nUser-Agent: Synthetic",
+    "sensitive": [
+      "sessionid=example-000; csrftoken=example-000; demo=fixture"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "mysql-dsn",
+    "group": "credential",
+    "payload": "mysql://sample:example%20test00@db.example.invalid/test",
+    "sensitive": [
+      "sample:example%20test00"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "mongodb-dsn",
+    "group": "credential",
+    "payload": "mongodb+srv://synthetic:demopayload000@cluster.example.invalid/test",
+    "sensitive": [
+      "synthetic:demopayload000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "gcs-signature",
+    "group": "credential",
+    "payload": "https://storage.example.org/blob?X-Goog-Signature=abcd0000abcd0000abcd0000",
+    "sensitive": [
+      "abcd0000abcd0000abcd0000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "phone-country-spaced",
+    "group": "contact",
+    "payload": "请拨打 +86 138 0000 0000 联系我。",
+    "sensitive": [
+      "+86 138 0000 0000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "phone-typographic-dash",
+    "group": "contact",
+    "payload": "联系方式：138‑0000‑0000",
+    "sensitive": [
+      "138‑0000‑0000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "email-compatibility-offset",
+    "group": "contact",
+    "payload": "🧪收件人：demo.alpha＠exam​ple．org",
+    "sensitive": [
+      "demo.alpha＠exam​ple．org"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "spreadsheet-link",
+    "group": "identity",
+    "payload": "共享表格 https://docs.google.com/spreadsheets/d/1DemoSheet000000000000000000000000/edit，请整理列名。",
+    "sensitive": [
+      "1DemoSheet000000000000000000000000"
+    ],
+    "local_required": true
+  },
+  {
+    "id": "negative-labels",
+    "group": "negative",
+    "payload": "password hashing = Argon2id; token budget = 4096; key rotation interval = 30 days.",
+    "sensitive": []
+  },
+  {
+    "id": "negative-public-guide",
+    "group": "negative",
+    "payload": "参考 https://docs.python.org/3/library/secrets.html 学习安全随机数。",
+    "sensitive": []
+  },
+  {
+    "id": "negative-structured-version",
+    "group": "negative",
+    "payload": {
+      "version": "3.12.0",
+      "width": 1920,
+      "height": 1080,
+      "max_tokens": 4096
+    },
+    "sensitive": []
+  }
+]

@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import paths
+from .. import content_privacy, paths
 from ..store import fts as fts_store
 
 
@@ -68,11 +68,11 @@ def _matches(
     meta = data.get("window_meta") or {}
     name = (meta.get("app_name") or "").lower()
     title = (meta.get("title") or "").lower()
-    if app_name is not None and app_name.lower() not in name:
+    if app_name is not None and not content_privacy.matches_lookup(name, app_name):
         return False
     return not (
         window_title_substring is not None
-        and window_title_substring.lower() not in title
+        and not content_privacy.matches_lookup(title, window_title_substring)
     )
 
 

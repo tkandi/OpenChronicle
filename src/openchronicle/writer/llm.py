@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from .. import content_privacy
+from .. import content_privacy, privacy_audit, privacy_scope
 from ..config import Config, resolve_api_key
 from ..logger import get
 from ..model_failures import record_model_failure
@@ -38,9 +38,12 @@ def call_llm(
 
     Respects OPENCHRONICLE_LLM_MOCK=1 for tests: returns a minimal stub.
     """
-    messages = content_privacy.sanitize_messages(messages, cfg)
+    scope_revision = privacy_scope.load().revision if content_privacy.enabled(cfg) else None
+    with privacy_audit.scope("llm_input", stage) as trace_id:
+        messages = content_privacy.sanitize_messages(messages, cfg)
     if os.environ.get("OPENCHRONICLE_LLM_MOCK") == "1":
-        return content_privacy.sanitize_response(_mock_response(stage, messages, tools, json_mode), cfg)
+        with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
+            return content_privacy.sanitize_response(_mock_response(stage, messages, tools, json_mode), cfg)
     model_cfg = cfg.model_for(stage)
     kwargs: dict[str, Any] = {
         "model": model_cfg.model,
@@ -63,8 +66,11 @@ def call_llm(
     try:
         import litellm  # imported lazily to keep CLI startup fast
 
+        if scope_revision is not None and privacy_scope.load().revision != scope_revision:
+            raise content_privacy.PrivacyBlocked("scope_changed")
         response = litellm.completion(**kwargs)
-        return content_privacy.sanitize_response(response, cfg)
+        with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
+            return content_privacy.sanitize_response(response, cfg)
     except content_privacy.PrivacyBlocked:
         raise
     except Exception as exc:  # noqa: BLE001

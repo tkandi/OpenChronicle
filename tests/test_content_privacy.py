@@ -27,7 +27,7 @@ from openchronicle.writer import llm, session_reducer
 def privacy_cfg(ac_root, monkeypatch):
     cfg = Config(capture=CaptureConfig(content_privacy_enabled=True))
     paths.config_file().write_text("[capture]\ncontent_privacy_enabled = true\n")
-    def detect(request, timeout):
+    def detect(request, timeout, cfg=None):
         if request["op"] == "health":
             return {"ok": True, "model": "test", "revision": "test", "device": "cpu"}
         text = request["text"]
@@ -104,7 +104,7 @@ def test_capture_failure_never_persists_or_indexes(privacy_cfg, monkeypatch):
     {"spans": [{"start": 0, "end": 5, "label": "unknown"}]},
 ])
 def test_invalid_detector_response_never_passes_original(privacy_cfg, monkeypatch, reply):
-    def bad(request, timeout):
+    def bad(request, timeout, cfg=None):
         return {"ok": True, "sha256": hashlib.sha256(request["text"].encode()).hexdigest(), **reply}
     monkeypatch.setattr(privacy, "_rpc", bad)
     with pytest.raises(privacy.PrivacyBlocked):
@@ -136,6 +136,93 @@ def test_no_network_call_if_privacy_unavailable(privacy_cfg, monkeypatch):
     monkeypatch.setattr(litellm, "completion", lambda **kwargs: pytest.fail("external call occurred"))
     with pytest.raises(privacy.PrivacyBlocked):
         llm.call_llm(privacy_cfg, "timeline", messages=[{"role": "user", "content": "private input"}])
+
+
+def test_prefilter_hides_rules_known_people_and_repeated_structured_secret_before_rpc(privacy_cfg, monkeypatch):
+    privacy._alias("private_person", "Alice Example")
+    requests = []
+    def inspect(request, timeout, cfg=None):
+        text = request["text"]
+        requests.append(text)
+        return {"spans": [], "sha256": hashlib.sha256(text.encode()).hexdigest()}
+    monkeypatch.setattr(privacy, "_rpc", inspect)
+    result = privacy.sanitize_payload({"password": "short🧪secret", "text":
+        "😀 Alice Example repeats short🧪secret; alice@example.invalid 13800138000\npublic notes"}, privacy_cfg)
+    assert requests
+    for secret in ("Alice Example", "short🧪secret", "alice@example.invalid", "13800138000"):
+        assert secret not in requests[0] and secret not in json.dumps(result, ensure_ascii=False)
+    assert "😀" in requests[0] and "public notes" in requests[0]
+
+
+_QUALITY_CASES = json.loads((Path(__file__).parent / "fixtures/privacy_quality_cases.json").read_text())
+_HOLDOUT_CASES = json.loads((Path(__file__).parent / "fixtures/privacy_quality_holdout.json").read_text())
+
+
+@pytest.mark.parametrize("case", [c for c in _QUALITY_CASES + _HOLDOUT_CASES if c.get("local_required")], ids=lambda c: c["id"])
+def test_credentials_and_known_formats_are_fully_masked_before_transport(privacy_cfg, monkeypatch, case):
+    captured = {}
+    original_detect = privacy._detect
+    def traced(text, *args, **kwargs):
+        captured["source"] = text
+        rows = original_detect(text, *args, **kwargs)
+        captured["spans"] = rows
+        return rows
+    def no_model_recognition(request, timeout, cfg=None):
+        captured["wire"] = request["text"]
+        return {"spans": [], "sha256": hashlib.sha256(request["text"].encode()).hexdigest()}
+    monkeypatch.setattr(privacy, "_detect", traced)
+    monkeypatch.setattr(privacy, "_rpc", no_model_recognition)
+    privacy.sanitize_payload(case["payload"], privacy_cfg)
+    for value in case["sensitive"]:
+        start = captured["source"].index(value)
+        positions = {start+i for i, c in enumerate(value) if c.isalnum()}
+        assert all(captured["wire"][i].isspace() for i in positions)
+        if case["group"] == "credential":
+            secret_positions = {i for a, b, label in captured["spans"] if label == "secret" for i in range(a, b)}
+            assert positions <= secret_positions
+
+
+def test_file_templates_and_globs_are_not_person_names():
+    assert privacy.rule_spans("Use person-*.md or person-{name}.md or person-?.md") == []
+
+
+def test_fullwidth_secret_field_names_cover_numeric_and_string_values(privacy_cfg):
+    result = privacy.sanitize_payload({"ＰＩＮ": 7319, "ＰＡＳＳＷＯＲＤ": "synthetic quoted secret"}, privacy_cfg)
+    assert result["ＰＩＮ"] == "[SECRET]" and result["ＰＡＳＳＷＯＲＤ"] == "[SECRET]"
+
+
+def test_new_alias_files_read_search_and_tags_keep_literal_handles(privacy_cfg):
+    alias = privacy._alias("private_person", "Alice Example")
+    name = f"person-{alias}.md"
+    with fts.cursor() as conn:
+        # Both formats can coexist. A literal existing handle must win.
+        for path, body in ((name, "New synthetic entry"), ("person-Alice Example.md", "Legacy synthetic entry")):
+            entries.create_file(conn, name=path, description="Synthetic", tags=[alias])
+            entries.append_entry(conn, name=path, content=body, tags=[alias])
+        found = mcp_server._read_memory(conn, path=name, tags=["Alice Example"])
+        assert found["entries"][0]["body"] == "New synthetic entry"
+        hits = mcp_server._search(conn, query="synthetic", paths=[name])["results"]
+        assert len(hits) == 1 and hits[0]["path"] == name
+        assert privacy.resolve_memory_path(name) == name
+    server = mcp_server.build_server(privacy_cfg)
+    result = asyncio.run(server.call_tool("read_memory", {"path": name, "tags": [alias]}))
+    assert "New synthetic entry" in str(result) and "Alice Example" not in str(result)
+
+
+def test_alias_capture_filters_match_new_and_legacy_values(privacy_cfg):
+    from openchronicle.mcp import captures
+    alias = privacy._alias("private_person", "Alice Example")
+    data = {"window_meta": {"app_name": alias, "title": "Meeting with " + alias}}
+    assert captures._matches(data, "Alice Example", "Alice Example")
+    assert captures._matches(data, alias, alias)
+    with fts.cursor() as conn:
+        for i, app in enumerate(["Alice Example", alias]):
+            fts.insert_capture(conn, id=f"capture-{i}", timestamp="2026-10-09T01:00:00+08:00", app_name=app,
+                bundle_id="synthetic", window_title="", focused_role="", focused_value="",
+                visible_text="Synthetic search marker", url="")
+        for selector in [alias, "Alice Example"]:
+            assert len(fts.search_captures(conn, query="Synthetic", app_name=selector)) == 2
+            assert len(fts.recent_captures(conn, app_name=selector)) == 2
 
 
 def test_multimodal_llm_payload_fails_closed(privacy_cfg):
@@ -234,7 +321,7 @@ def test_chunk_inspection_covers_every_character_and_preserves_boundary_entity()
 
 
 def test_filename_rule_and_known_entities_cover_model_misses(privacy_cfg, monkeypatch):
-    def empty(request, timeout):
+    def empty(request, timeout, cfg=None):
         return {"ok": True, "spans": [], "sha256": hashlib.sha256(request["text"].encode()).hexdigest()}
     monkeypatch.setattr(privacy, "_rpc", empty)
     safe = privacy.sanitize_payload({"path": "person-Alice Morgan.md", "description": "Alice Morgan"}, privacy_cfg)

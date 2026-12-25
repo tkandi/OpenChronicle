@@ -443,7 +443,7 @@ def _run_tool_loop(
             # Resolve only an existing local file handle. Never restore entity
             # values in generated bodies or return the vault to the model.
             if isinstance(args.get("path"), str):
-                resolved = content_privacy.restore_handles(args["path"])
+                resolved = content_privacy.resolve_memory_path(args["path"])
                 try:
                     exists = files_mod.memory_path(resolved).exists()
                 except ValueError:
