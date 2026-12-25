@@ -46,6 +46,7 @@ CREATE INDEX IF NOT EXISTS idx_files_prefix ON files(prefix);
 -- disk stays authoritative for screenshots (not duplicated here). Populated
 -- write-through from capture/scheduler; rows removed by cleanup_buffer when the
 -- JSON is deleted. Screenshot-strip leaves this untouched (text unchanged).
+CREATE TABLE IF NOT EXISTS capture_versions(id TEXT, prior TEXT, PRIMARY KEY(id,prior));
 CREATE TABLE IF NOT EXISTS captures (
     rowid INTEGER PRIMARY KEY AUTOINCREMENT,
     id TEXT UNIQUE NOT NULL,

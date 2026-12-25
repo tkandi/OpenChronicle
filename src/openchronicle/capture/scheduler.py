@@ -419,8 +419,36 @@ def _write_capture(out: dict[str, Any]) -> Path:
     """Persist a built capture dict to the buffer, index it for search, and log."""
     from .. import content_privacy
     out = content_privacy.sanitize_capture(out, None)
-    ts = out["timestamp"]
-    path = paths.capture_buffer_dir() / f"{_safe_filename(ts)}.json"
+    from ..session.store import processing_lock
+    from . import catalog
+    import sqlite3
+    with processing_lock("capture retention"):
+        stem = _safe_filename(out["timestamp"])
+        path = catalog.locate(stem)
+        try:
+            with fts_store.cursor() as conn:
+                catalog.recover(conn)
+                indexed = conn.execute("SELECT 1 FROM captures WHERE id=?", (stem,)).fetchone()
+        except sqlite3.Error:
+            # Never overwrite evidence while FTS is unavailable. A deterministic
+            # collision spelling keeps the capture eligible for later backfill.
+            indexed = True
+        if not indexed and not path.exists():
+            return _persist(path, out)
+        if path.exists() and catalog.read(path) == out:
+            _index_capture(path.stem, out)
+            return path
+        suffix = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
+        path = catalog.locate(stem + "~" + suffix)
+        if not path.exists():
+            return _persist(path, out)
+        if catalog.read(path) == out:
+            _index_capture(path.stem, out)
+            return path
+        raise ValueError("capture identity collision")
+
+
+def _persist(path: Path, out: dict[str, Any]) -> Path:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
@@ -428,7 +456,7 @@ def _write_capture(out: dict[str, Any]) -> Path:
             stream.write(json.dumps(out, ensure_ascii=False))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        os.link(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     _index_capture(path.stem, out)
@@ -512,7 +540,7 @@ def capture_once(
     from .. import privacy_pending
     if isinstance(out, privacy_pending.QueuedCapture):
         written = privacy_pending.drain(cfg, _write_capture)
-        return next((p for p in written if p.stem == _safe_filename(out.timestamp)), None)
+        return next((p for p in written if p.stem.partition("~")[0] == _safe_filename(out.timestamp)), None)
     if out is None:
         return None
     return _write_capture(out)
@@ -778,7 +806,7 @@ def cleanup_buffer(
     buf = paths.capture_buffer_dir()
     from .. import privacy_pending
     from ..session.store import processing_lock
-    from . import retention
+    from . import catalog, retention
 
     counts = {"deleted": 0, "stripped": 0, "evicted": 0}
     with processing_lock("capture retention"):
@@ -792,36 +820,19 @@ def cleanup_buffer(
         until = datetime.fromisoformat(processed_before_ts).timestamp() if processed_before_ts else None
         queue_state = privacy_pending.stats()
         actions = retention.plan(buf, until, queue_state, cutoff, strip, max_mb * 1024 * 1024)
-        removed = []
-        for action in actions:
-            p = action.path
-            try:
+        with fts_store.cursor() as conn:
+            catalog.recover(conn)
+            for action in actions:
+                p = action.path
                 if retention.signature(p.lstat()) != retention.signature(action.stat):
                     continue
                 if action.kind == "stripped":
                     if not _strip_screenshot_inplace(p):
                         continue
                 else:
-                    p.unlink()
-                    removed.append(p.stem)
+                    catalog.retire(conn, p)
                 counts[action.kind] += 1
-            except OSError:
-                continue
-        if removed:
-            _delete_captures_from_fts(removed)
         return counts
-
-
-def _delete_captures_from_fts(stems: list[str]) -> None:
-    """Drop matching rows from the captures index. Non-fatal on failure."""
-    try:
-        with fts_store.cursor() as conn:
-            for stem in stems:
-                fts_store.delete_capture(conn, stem)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "captures FTS delete failed for %d stems: %s", len(stems), exc
-        )
 
 
 def _strip_screenshot_inplace(path: Path) -> bool:

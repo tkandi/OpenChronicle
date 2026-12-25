@@ -54,6 +54,11 @@ def _stem_to_dt(stem: str) -> datetime | None:
     # Capture filenames look like ``2026-04-21T17-07-32p08-00`` or
     # ``…m05-00`` for negative offsets. Reverse the sanitisation that
     # scheduler.py applied so fromisoformat can parse it.
+    if "~" in stem:
+        import re
+        stem, token = stem.rsplit("~", 1)
+        if not re.fullmatch("[a-f0-9]{64}", token):
+            return None
     if len(stem) < 20:
         return None
     try:

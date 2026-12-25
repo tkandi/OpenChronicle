@@ -21,21 +21,8 @@ from ..store import fts as fts_store
 
 def _parse_stem(stem: str) -> datetime | None:
     """Invert ``scheduler._safe_filename``. Returns None on malformed input."""
-    try:
-        date_part, _, rest = stem.partition("T")
-        if not rest:
-            return None
-        for sign, marker in (("+", "p"), ("-", "m")):
-            if marker in rest:
-                time_part, _, offset = rest.partition(marker)
-                h, m, s = time_part.split("-")
-                oh, om = offset.split("-")
-                return datetime.fromisoformat(
-                    f"{date_part}T{h}:{m}:{s}{sign}{oh}:{om}"
-                )
-        return None
-    except (ValueError, IndexError):
-        return None
+    from ..timeline.aggregator import _stem_to_dt
+    return _stem_to_dt(stem)
 
 
 def _parse_at(text: str) -> datetime:
@@ -78,8 +65,9 @@ def _matches(
 
 def _load_capture(path: Path) -> dict[str, Any] | None:
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        from ..capture.catalog import read
+        return read(path)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return None
 
 
@@ -125,9 +113,49 @@ def _format_response(
     return out
 
 
+def _exact(stem, app_name, window_title_substring, include_screenshot):
+    from ..capture import catalog
+    from ..session.store import processing_lock
+
+    with processing_lock("capture retention"), fts_store.cursor() as conn:
+        row = conn.execute("SELECT * FROM captures WHERE id=?", (stem,)).fetchone()
+        try:
+            path = catalog.locate(stem)
+            if path.exists() and not any(p.name == path.name for p in path.parent.iterdir()):
+                return None  # case-insensitive volume, not the requested id
+            data = catalog.read(path)
+            if row and row["timestamp"] != data["timestamp"]:
+                raise ValueError("identity conflict")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if not row:
+                return None
+            status = "index_only" if isinstance(exc, FileNotFoundError) else "unverified"
+            data = {"window_meta": {"app_name": row["app_name"], "title": row["window_title"]}}
+            if not _matches(data, app_name, window_title_substring):
+                return None
+            return {"file_stem": stem, "availability": status, "timestamp": row["timestamp"],
+                    "app_name": row["app_name"], "window_title": row["window_title"],
+                    "visible_text": row["visible_text"], "url": row["url"], "source": "index",
+                    "screenshot_available": False}
+        if not _matches(data, app_name, window_title_substring):
+            return None
+        return {**_format_response(path, data, include_screenshot), "file_stem": stem,
+                "availability": "stripped" if data.get("screenshot_stripped") else "available",
+                "source": "buffer"}
+
+
+def availability(stem):
+    from ..capture.catalog import locate
+    try:
+        return "file_present" if locate(stem).is_file() else "index_only"
+    except (OSError, ValueError):
+        return "unverified"
+
+
 def read_recent_capture(
     *,
     at: str | None = None,
+    file_stem: str | None = None,
     app_name: str | None = None,
     window_title_substring: str | None = None,
     include_screenshot: bool = False,
@@ -138,6 +166,8 @@ def read_recent_capture(
     ``at`` None → newest matching capture overall.
     ``at`` set → nearest-in-time match, bounded by ``max_age_minutes`` on either side.
     """
+    if file_stem is not None:
+        return _exact(file_stem, app_name, window_title_substring, include_screenshot)
     buf = paths.capture_buffer_dir()
     if not buf.exists():
         return None
@@ -218,6 +248,7 @@ def search_captures(
             "snippet": h.snippet,
             "rank": h.rank,
             "file_stem": h.id,
+            "availability": availability(h.id),
             "focused_role": h.focused_role,
             "focused_value_preview": (h.focused_value or "")[:200],
         }
@@ -311,7 +342,7 @@ def current_context(
                     "focused_role": r.focused_role,
                     "focused_value": r.focused_value,
                     "visible_text": visible,
-                    "file_stem": r.id,
+                    "file_stem": r.id, "availability": availability(r.id),
                 }
             )
         timeline = _recent_timeline_blocks(conn, timeline_limit)
@@ -325,7 +356,7 @@ def current_context(
                 "app_name": r.app_name,
                 "window_title": r.window_title,
                 "focused_role": r.focused_role,
-                "file_stem": r.id,
+                "file_stem": r.id, "availability": availability(r.id),
             }
         )
 

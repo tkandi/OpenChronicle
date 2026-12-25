@@ -491,6 +491,7 @@ def build_server(cfg: Config | None = None):
         window_title_substring: str | None = None,
         include_screenshot: bool = False,
         max_age_minutes: int = 15,
+        file_stem: str | None = None,
     ) -> str:
         """Hydrate ONE raw screen capture — the actual visible_text, focused
         input value, URL, and (optionally) screenshot from the buffer.
@@ -504,6 +505,7 @@ def build_server(cfg: Config | None = None):
         `search_captures` first; this tool fetches one specific moment.
 
         Arguments:
+          file_stem               — exact search result id. No nearest-time substitution.
           at                      — ISO timestamp ("2026-04-22T14:30") or bare
                                     "HH:MM[:SS]" (today local). Omit for the
                                     newest matching capture.
@@ -532,7 +534,7 @@ def build_server(cfg: Config | None = None):
             app_name=app_name,
             window_title_substring=window_title_substring,
             include_screenshot=include_screenshot,
-            max_age_minutes=max_age_minutes,
+            max_age_minutes=max_age_minutes, file_stem=file_stem,
         )
         return json.dumps(result, ensure_ascii=False)
 
@@ -558,7 +560,7 @@ def build_server(cfg: Config | None = None):
 
         Returns the top-`limit` matching captures (BM25-ranked) with snippet
         highlighting (matched tokens wrapped in `[...]`). Each hit includes
-        `file_stem` — pass that as `at` to `read_recent_capture` to get the
+        `file_stem` — pass that as `file_stem` to `read_recent_capture` to get the
         full visible_text.
 
         Examples:

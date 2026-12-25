@@ -1162,70 +1162,25 @@ def rebuild_index() -> None:
 
 @app.command("rebuild-captures-index")
 def rebuild_captures_index() -> None:
-    """Backfill captures_fts from capture-buffer/*.json on disk.
-
-    Re-runnable: existing rows are upserted via INSERT OR REPLACE, so this
-    is safe to invoke any time the captures index has fallen out of sync
-    (e.g. fresh upgrade onto a populated buffer, or an FTS write the
-    capture worker logged but didn't commit).
-    """
-    import json
+    """Refresh verified capture files, retaining unmatched index evidence."""
+    from .capture import catalog
+    from .session.store import processing_lock
 
     _init()
     buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        with fts.cursor() as conn:
-            conn.execute("DELETE FROM captures")
-        console.print("[yellow]No capture-buffer directory; nothing to rebuild.[/yellow]")
-        return
-
-    files = sorted(p for p in buf.iterdir() if p.is_file() and p.suffix == ".json")
-    file_ids = {p.stem for p in files}
-    with fts.cursor() as conn:
-        rows = conn.execute("SELECT id FROM captures").fetchall()
-    stale_ids = [row["id"] for row in rows if row["id"] not in file_ids]
-    _delete_capture_rows(stale_ids)
-
-    if not files:
-        console.print("[yellow]capture-buffer is empty; nothing to rebuild.[/yellow]")
-        return
-
-    indexed = 0
-    skipped = 0
-    with fts.cursor() as conn:
+    indexed = skipped = 0
+    with processing_lock("capture retention"), fts.cursor() as conn:
+        catalog.recover(conn)
+        files = list(buf.glob("*.json"))
+        ids = {p.stem for p in files}
+        gaps = sum(row[0] not in ids for row in conn.execute("SELECT id FROM captures"))
         for p in files:
             try:
-                data = json.loads(p.read_text())
-            except (OSError, json.JSONDecodeError) as exc:
-                skipped += 1
-                console.print(f"[yellow]skip {p.name}: {exc}[/yellow]")
-                continue
-            meta = data.get("window_meta") or {}
-            focused = data.get("focused_element") or {}
-            try:
-                fts.insert_capture(
-                    conn,
-                    id=p.stem,
-                    timestamp=data.get("timestamp", ""),
-                    app_name=meta.get("app_name") or "",
-                    bundle_id=meta.get("bundle_id") or "",
-                    window_title=meta.get("title") or "",
-                    focused_role=focused.get("role") or "",
-                    focused_value=focused.get("value") or "",
-                    visible_text=data.get("visible_text") or "",
-                    url=data.get("url") or "",
-                )
+                catalog.backfill(conn, p)
                 indexed += 1
-            except Exception as exc:  # noqa: BLE001
+            except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 skipped += 1
-                console.print(f"[yellow]skip {p.name}: {exc}[/yellow]")
-            if indexed % 200 == 0 and indexed > 0:
-                console.print(f"  indexed {indexed} / {len(files)}…")
-
-    console.print(
-        f"[green]Captures index rebuilt: {indexed} indexed, {skipped} skipped "
-        f"(of {len(files)} files).[/green]"
-    )
+    console.print(f"Captures: {indexed} verified, {skipped} unverified, {gaps} index-only retained.")
 
 
 @app.command()
@@ -1369,41 +1324,21 @@ def _warn_if_running() -> None:
         )
 
 
-def _delete_capture_rows(capture_ids: list[str]) -> None:
-    """Delete capture rows in one explicit transaction.
-
-    fts.connect uses autocommit mode, so sqlite3's connection context manager
-    does not open a transaction for us here.
-    """
-    if not capture_ids:
-        return
-    with fts.cursor() as conn:
-        conn.execute("BEGIN")
-        try:
-            conn.executemany(
-                "DELETE FROM captures WHERE id=?",
-                ((capture_id,) for capture_id in capture_ids),
-            )
-            conn.execute("COMMIT")
-        except Exception:  # noqa: BLE001
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-
-
 def _clean_captures() -> int:
-    buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        return 0
-    removed_stems: list[str] = []
-    n = 0
-    for p in buf.iterdir():
-        if p.suffix == ".json" and p.is_file():
-            p.unlink()
-            removed_stems.append(p.stem)
-            n += 1
-    _delete_capture_rows(removed_stems)
-    return n
+    from .capture import catalog, retention
+    from .session.store import processing_lock
+    from . import privacy_pending
+    with processing_lock("capture retention"), fts.cursor() as conn:
+        catalog.recover(conn)
+        files = list(paths.capture_buffer_dir().glob("*.json"))
+        queue = privacy_pending.saved_stats()
+        if (retention.status().get("blocked") or queue.get("unavailable") or queue.get("count")
+                or queue.get("recovery_floor") is not None or len(files) > retention.MAX_ITEMS
+                or sum(p.stat().st_size for p in files) > retention.MAX_BYTES):
+            raise ValueError("Protected capture history requires offline review")
+        for p in files:
+            catalog.retire(conn, p)
+        return len(files)
 
 
 def _clean_timeline() -> int:

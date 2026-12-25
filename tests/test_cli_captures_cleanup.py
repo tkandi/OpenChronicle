@@ -39,7 +39,7 @@ def test_clean_captures_removes_matching_index_rows(ac_root) -> None:
     assert rows == []
 
 
-def test_rebuild_captures_index_drops_rows_for_missing_files(ac_root, monkeypatch) -> None:
+def test_rebuild_captures_index_preserves_rows_for_missing_files(ac_root, monkeypatch) -> None:
     from openchronicle import paths
     from openchronicle.store import fts
 
@@ -85,5 +85,5 @@ def test_rebuild_captures_index_drops_rows_for_missing_files(ac_root, monkeypatc
             "SELECT id, window_title, visible_text FROM captures ORDER BY id"
         ).fetchall()
     assert [(row["id"], row["window_title"], row["visible_text"]) for row in rows] == [
-        ("kept", "Python docs", "urllib.parse docs")
+        ("kept", "Python docs", "urllib.parse docs"), ("stale", "Deleted page", "deleted text")
     ]
