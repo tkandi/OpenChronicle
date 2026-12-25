@@ -776,87 +776,40 @@ def cleanup_buffer(
        Oldest already-absorbed files go first. ``max_mb=0`` disables this.
     """
     buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        return {"deleted": 0, "stripped": 0, "evicted": 0}
-
-    now = time.time()
-    delete_cutoff = now - retention_hours * 3600
-    strip_cutoff = (
-        now - screenshot_retention_hours * 3600
-        if screenshot_retention_hours and screenshot_retention_hours > 0
-        else None
-    )
-    absorbed_before = (datetime.fromisoformat(processed_before_ts).timestamp()
-                       if processed_before_ts is not None else None)
     from .. import privacy_pending
-    queue_state = privacy_pending.stats()
-    barriers = [queue_state.get(k) for k in ("oldest", "recovery_floor")]
-    for stamp in (x for x in barriers if x is not None):
-        absorbed_before = min(absorbed_before, stamp) if absorbed_before is not None else stamp
+    from ..session.store import processing_lock
+    from . import retention
 
-    def was_absorbed(path: Path) -> bool:
-        if absorbed_before is None:
-            return True
-        from ..timeline.aggregator import _stem_to_dt
-        captured = _stem_to_dt(path.stem)
-        return captured is not None and captured.timestamp() < absorbed_before
-
-    deleted = stripped = evicted = 0
-    surviving: list[tuple[float, Path, int]] = []  # (mtime, path, size_after_pass)
-    removed_stems: list[str] = []  # for FTS delete-through
-
-    for p in sorted(buf.iterdir()):
-        if not p.is_file() or p.suffix != ".json":
-            continue
-        is_absorbed = was_absorbed(p)
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-
-        if is_absorbed and st.st_mtime <= delete_cutoff:
+    counts = {"deleted": 0, "stripped": 0, "evicted": 0}
+    with processing_lock("capture retention"):
+        if buf.is_symlink() or not buf.is_dir() or retention_hours <= 0:
+            return counts
+        now = time.time()
+        cutoff = now - retention_hours * 3600
+        strip = now - screenshot_retention_hours * 3600 if screenshot_retention_hours and (
+            0 < screenshot_retention_hours < retention_hours
+        ) else None
+        until = datetime.fromisoformat(processed_before_ts).timestamp() if processed_before_ts else None
+        queue_state = privacy_pending.stats()
+        actions = retention.plan(buf, until, queue_state, cutoff, strip, max_mb * 1024 * 1024)
+        removed = []
+        for action in actions:
+            p = action.path
             try:
-                p.unlink()
-                deleted += 1
-                removed_stems.append(p.stem)
+                if retention.signature(p.lstat()) != retention.signature(action.stat):
+                    continue
+                if action.kind == "stripped":
+                    if not _strip_screenshot_inplace(p):
+                        continue
+                else:
+                    p.unlink()
+                    removed.append(p.stem)
+                counts[action.kind] += 1
             except OSError:
-                pass
-            continue
-
-        if (
-            is_absorbed
-            and strip_cutoff is not None
-            and st.st_mtime <= strip_cutoff
-            and _strip_screenshot_inplace(p)
-        ):
-            stripped += 1
-            with contextlib.suppress(OSError):
-                st = p.stat()
-
-        surviving.append((st.st_mtime, p, st.st_size))
-
-    if max_mb > 0:
-        limit = max_mb * 1024 * 1024
-        total = sum(sz for _, _, sz in surviving)
-        if total > limit:
-            surviving.sort()  # oldest first by mtime
-            for _mtime, path, size in surviving:
-                if total <= limit:
-                    break
-                if not was_absorbed(path):
-                    continue  # don't evict un-absorbed captures
-                try:
-                    path.unlink()
-                    total -= size
-                    evicted += 1
-                    removed_stems.append(path.stem)
-                except OSError:
-                    pass
-
-    if removed_stems:
-        _delete_captures_from_fts(removed_stems)
-
-    return {"deleted": deleted, "stripped": stripped, "evicted": evicted}
+                continue
+        if removed:
+            _delete_captures_from_fts(removed)
+        return counts
 
 
 def _delete_captures_from_fts(stems: list[str]) -> None:
@@ -873,21 +826,16 @@ def _delete_captures_from_fts(stems: list[str]) -> None:
 
 def _strip_screenshot_inplace(path: Path) -> bool:
     """Rewrite a capture JSON without screenshot payloads. Returns True if stripped."""
+    from . import retention
+
     try:
-        raw = path.read_text()
-    except OSError:
-        return False
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return False
-    if "screenshot" not in data and "screenshots" not in data:
-        return False
-    data.pop("screenshot", None)
-    data.pop("screenshots", None)
-    data["screenshot_stripped"] = True
-    try:
-        path.write_text(json.dumps(data, ensure_ascii=False))
+        if path.is_symlink():
+            return False
+        before = path.stat()
+        raw = retention.stripped(path)
+        if raw is None:
+            return False
+        retention.atomic(path, raw, before)
         return True
     except OSError:
         return False
