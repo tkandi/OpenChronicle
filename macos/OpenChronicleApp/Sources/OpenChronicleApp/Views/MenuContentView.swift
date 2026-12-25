@@ -102,6 +102,8 @@ struct MenuContentView: View {
     if backend.isTransitioning { return "Changing backend state…" }
     if capturePause.isPaused { return capturePause.statusText }
     if !backend.snapshot.isRunning { return "Stopped" }
+    if backend.snapshot.pipelineState == "blocked" { return "Waiting for privacy inspection" }
+    if backend.snapshot.pendingCaptures > 0 { return "Recovering \(backend.snapshot.pendingCaptures) captures" }
     if backend.snapshot.owner == .external { return "Running outside the app" }
     return "Capturing"
   }
@@ -110,6 +112,7 @@ struct MenuContentView: View {
     if backend.isTransitioning { return .orange }
     if capturePause.isPaused { return .orange }
     if !backend.snapshot.isRunning { return .red }
+    if backend.snapshot.pipelineState == "blocked" || backend.snapshot.pendingCaptures > 0 { return .orange }
     return .green
   }
 

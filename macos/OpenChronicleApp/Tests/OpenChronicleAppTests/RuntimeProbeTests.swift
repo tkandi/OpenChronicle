@@ -77,6 +77,27 @@ final class RuntimeProbeTests: XCTestCase {
     XCTAssertEqual(locator.locate()?.executableURL, executable)
   }
 
+  func testWarningLogIsNotReportedAsSuccessfulCapture() throws {
+    try Data("2026-10-26 18:00:00 [WARNING] capture skipped\n".utf8).write(to: paths.captureLog)
+    let snapshot = RuntimeProbe(paths: paths).snapshot(managedPID: nil)
+    XCTAssertNil(snapshot.lastCaptureDate)
+    XCTAssertNil(snapshot.lastCaptureFileName)
+  }
+
+  func testReplayUsesOriginalCaptureTimeAndReportsBlockedPipeline() throws {
+    let fileName = "2026-10-24T21-18-13p08-00.json"
+    let capture = paths.captureBuffer.appendingPathComponent(fileName)
+    try Data(#"{"timestamp":"2026-10-24T21:18:13+08:00"}"#.utf8).write(to: capture)
+    try Data("2026-10-26 18:00:00 [INFO] capture ok: \(fileName)\n".utf8).write(to: paths.captureLog)
+    try FileManager.default.createDirectory(at: paths.runtimeDirectory, withIntermediateDirectories: true)
+    let health: [String: Any] = ["time": Date().timeIntervalSince1970, "state": "blocked", "pending_count": 1437]
+    try JSONSerialization.data(withJSONObject: health).write(to: paths.runtimeDirectory.appendingPathComponent("pipeline-health.json"))
+    let snapshot = RuntimeProbe(paths: paths).snapshot(managedPID: nil)
+    XCTAssertEqual(snapshot.lastCaptureDate, ISO8601DateFormatter().date(from: "2026-10-24T21:18:13+08:00"))
+    XCTAssertEqual(snapshot.pipelineState, "blocked")
+    XCTAssertEqual(snapshot.pendingCaptures, 1437)
+  }
+
   @MainActor
   func testBackendControllerHostsForegroundChildAndStopsIt() async throws {
     let executable = root.appendingPathComponent("fake-openchronicle")

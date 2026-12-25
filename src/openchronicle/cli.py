@@ -215,7 +215,7 @@ def _status_payload(
     quiet_model_output: bool = False,
 ) -> dict:
     """Collect the status table's data in a stable machine-readable shape."""
-    from . import content_privacy
+    from . import content_privacy, pipeline_health
     pid = _read_pid()
     paused = paths.paused_flag().exists()
     capture_buffer = _capture_buffer_status()
@@ -225,6 +225,8 @@ def _status_payload(
     privacy_state = content_privacy.status(cfg)
     if privacy_state["enabled"] and privacy_state["state"] != "ready":
         health_label, health_style = "content privacy blocked (inspection pending)", "yellow"
+    elif privacy_state.get("pending", {}).get("count", 0):
+        health_label, health_style = "recovering encrypted capture backlog", "yellow"
 
     sessions = {"total": 0, "reduced": 0, "ended": 0, "failed": 0}
     memory = {"active_files": 0, "dormant_files": 0, "entries": 0}
@@ -254,6 +256,7 @@ def _status_payload(
             "active_files": file_counts.get("active", 0),
             "dormant_files": file_counts.get("dormant", 0),
             "entries": int(total_entries or 0),
+            "last_written": conn.execute("SELECT max(timestamp) FROM entries").fetchone()[0],
         }
 
         tlb_row = conn.execute(
@@ -324,6 +327,7 @@ def _status_payload(
         "timeline": timeline,
         "models": models,
         "content_privacy": privacy_state,
+        "pipeline_health": pipeline_health.read(),
     }
 
 
@@ -493,6 +497,13 @@ def status(
         "Timeline",
         f"{timeline['blocks']} blocks, last end: {timeline['last_end'] or '(none)'}",
     )
+    queue = payload.get("content_privacy", {}).get("pending", {})
+    if queue:
+        table.add_row("Encrypted queue", f"{queue['count']} pending; retention {queue['retention_hours']}h; "
+                      f"{queue['expiring_within_6h']} expire within 6h")
+        table.add_row("Capture losses", f"{queue['expired']} expired, {queue['evicted']} capacity evictions")
+    for alert in payload.get("pipeline_health", {}).get("alerts", []):
+        table.add_row("Attention", alert["message"])
 
     for stage in ("timeline", "reducer", "classifier", "compact"):
         model = payload["models"][stage]

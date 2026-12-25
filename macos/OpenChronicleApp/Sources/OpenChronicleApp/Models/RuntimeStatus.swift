@@ -25,6 +25,8 @@ struct RuntimeSnapshot: Equatable {
   var owner: RuntimeOwner
   var lastCaptureDate: Date?
   var lastCaptureFileName: String?
+  var pipelineState: String? = nil
+  var pendingCaptures: Int = 0
 
   static let stopped = RuntimeSnapshot(
     pid: nil,
@@ -80,6 +82,7 @@ struct RuntimeProbe {
     let pid = readPID()
     let running = pid.map(Self.isProcessAlive) ?? false
     let capture = latestCaptureFromLog()
+    let pipeline = pipelineHealth()
     let owner: RuntimeOwner
     if !running {
       owner = .stopped
@@ -95,7 +98,9 @@ struct RuntimeProbe {
       isPaused: fileManager.fileExists(atPath: paths.pausedFlag.path),
       owner: owner,
       lastCaptureDate: capture.date,
-      lastCaptureFileName: capture.fileName
+      lastCaptureFileName: capture.fileName,
+      pipelineState: pipeline.state,
+      pendingCaptures: pipeline.pending
     )
   }
 
@@ -138,7 +143,7 @@ struct RuntimeProbe {
       try handle.seek(toOffset: size - tailSize)
       let data = try handle.readToEnd() ?? Data()
       guard let text = String(data: data, encoding: .utf8) else {
-        return (attributes[.modificationDate] as? Date, nil)
+        return (nil, nil)
       }
       for line in text.split(separator: "\n", omittingEmptySubsequences: true).reversed() {
         guard let marker = line.range(of: "capture ok: ") else { continue }
@@ -146,16 +151,41 @@ struct RuntimeProbe {
         guard let token = suffix.split(whereSeparator: \.isWhitespace).first else { continue }
         let fileName = String(token)
         let captureURL = paths.captureBuffer.appendingPathComponent(fileName)
-        let captureAttributes = try? fileManager.attributesOfItem(atPath: captureURL.path)
-        let date =
-          captureAttributes?[.modificationDate] as? Date
-          ?? attributes[.modificationDate] as? Date
-        return (date, fileName)
+        if let data = try? Data(contentsOf: captureURL), data.count < 2_000_000,
+          let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let timestamp = payload["timestamp"] as? String,
+          let date = captureDate(timestamp)
+        {
+          return (date, fileName)
+        }
+        let stem = String(fileName.dropLast(5))
+        let pattern = #"^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(\.\d+)?([pm])(\d{2})-(\d{2})$"#
+        let iso = stem.replacingOccurrences(of: pattern, with: "$1T$2:$3:$4$5$6$7:$8", options: .regularExpression)
+          .replacingOccurrences(of: "p", with: "+").replacingOccurrences(of: "m", with: "-")
+        return (captureDate(iso), fileName)
       }
-      return (attributes[.modificationDate] as? Date, nil)
+      return (nil, nil)
     } catch {
-      return (attributes[.modificationDate] as? Date, nil)
+      return (nil, nil)
     }
+  }
+
+  private func captureDate(_ timestamp: String) -> Date? {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = formatter.date(from: timestamp) { return date }
+    formatter.formatOptions = [.withInternetDateTime]
+    return formatter.date(from: timestamp)
+  }
+
+  private func pipelineHealth() -> (state: String?, pending: Int) {
+    let url = paths.runtimeDirectory.appendingPathComponent("pipeline-health.json")
+    guard let data = try? Data(contentsOf: url), data.count < 32_000,
+      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let timestamp = value["time"] as? Double,
+      (0..<180).contains(Date().timeIntervalSince1970 - timestamp)
+    else { return (nil, 0) }
+    return (value["state"] as? String, value["pending_count"] as? Int ?? 0)
   }
 }
 

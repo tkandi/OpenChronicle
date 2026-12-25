@@ -23,6 +23,7 @@ from starlette.responses import JSONResponse, Response
 from . import (
     content_privacy,
     paths,
+    pipeline_health,
     privacy_admin,
     privacy_audit,
     privacy_pending,
@@ -172,7 +173,8 @@ async def _read_json(request: Request, *, limit: int = 1024):
 
 
 def pipeline_status(cfg):
-    result = {"capture_paused": capture_is_paused(), "capture_queue": privacy_pending.stats(),
+    result = {"capture_paused": capture_is_paused(), "capture_queue": privacy_pending.stats(cfg),
+              "health": pipeline_health.read(),
               "content_privacy_enabled": content_privacy.enabled(cfg), "images_omitted": content_privacy.enabled(cfg)}
     try:
         scope = privacy_scope.load().metadata()
@@ -187,6 +189,8 @@ def pipeline_status(cfg):
         result["summaries_pending"] = conn.execute("SELECT count(*) FROM sessions WHERE status IN ('ended','failed')").fetchone()[0]
         result["classifications_pending"] = conn.execute("SELECT count(*) FROM sessions WHERE last_error='classification pending'").fetchone()[0]
         result["timeline_latest"] = conn.execute("SELECT max(end_time) FROM timeline_blocks").fetchone()[0]
+        result["capture_latest"] = conn.execute("SELECT max(timestamp) FROM captures").fetchone()[0]
+        result["memory_latest"] = conn.execute("SELECT max(timestamp) FROM entries").fetchone()[0]
     finally:
         conn.close()
     return result

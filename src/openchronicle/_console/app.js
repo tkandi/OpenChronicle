@@ -52,7 +52,15 @@ function renderSummary(data){
   else notice("请求统计暂不可用；检测保护仍按当前配置运行。");
   const q=p.capture_queue||{};$("queue-count").textContent=number(q.count);$("queue-size").textContent=`加密队列 ${q.bytes<1048576?`${((q.bytes||0)/1024).toFixed(1)} KiB`:`${((q.bytes||0)/1048576).toFixed(1)} MiB`}`;$("summary-count").textContent=number(p.summaries_pending);$("classifier-count").textContent=number(p.classifications_pending);
   $("capture-state").textContent=p.capture_paused?"采集已暂停":"采集已开启";$("capture-state").className=`badge ${p.capture_paused?"warning":"good"}`;$("capture-toggle").textContent=p.capture_paused?"恢复采集":"暂停采集";$("capture-toggle").dataset.action=p.capture_paused?"capture_resume":"capture_pause";
-  $("queue-note").textContent=q.expired||q.evicted?`队列过期 ${number(q.expired)} 条 · 容量淘汰 ${number(q.evicted)} 条` :"队列上限 24 小时 · 128 MiB · 5,000 条";
+  $("queue-note").textContent=`保留 ${number(q.retention_hours||24)} 小时 · 最早记录 ${dateTime(q.oldest)} · 下次过期 ${dateTime(q.next_expiry)} · 6 小时内到期 ${number(q.expiring_within_6h)} 条 · 累计过期 ${number(q.expired)} 条 · 容量淘汰 ${number(q.evicted)} 条`;
+  const h=p.health||{},healthFresh=h.time&&Date.now()/1000-h.time<180;
+  $("pipeline-health").textContent=!healthFresh?"流水线状态待刷新":h.state!=="ready"?"隐私检查暂不可用，采集正在加密排队":q.count?"隐私检查已连接，正在处理积压":"隐私检查已连接";
+  $("pipeline-health").className=`badge ${healthFresh&&h.state==="ready"&&!q.count?"good":"warning"}`;
+  $("pipeline-freshness").textContent=`最新采集 ${p.capture_latest||"—"} · 时间线 ${p.timeline_latest||"—"} · 记忆写入 ${p.memory_latest||"—"}`;
+  const lossLines=(q.loss_ranges||[]).map(r=>`${dateTime(r.start)} 至 ${dateTime(r.end)}：区间内记录丢失 ${number(r.count)} 条`);
+  if(q.unlocated_losses)lossLines.push(`另有 ${number(q.unlocated_losses)} 条历史丢失未记录精确区间。`);
+  if(q.historical_loss_window)lossLines.push(`曾发生丢失的服务中断范围：${dateTime(q.historical_loss_window.start)} 至 ${dateTime(q.historical_loss_window.end)}，缺口在此范围内的精确位置未知`);
+  $("loss-ranges").textContent=lossLines.length?`${lossLines.join("；")}。缺失记录不能作为没有活动的依据。`:"尚无已记录的采集缺口。";
   $("updated").textContent=`更新于 ${clock(data.time)} · 统计自 ${dateTime(s.since)}`;$("connection").className="status ready";$("connection").lastChild.textContent=" 本机已连接";
 }
 function detailPairs(target,pairs){target.replaceChildren();for(const[label,value]of pairs)target.append(node("dt",label),node("dd",value??"—"));}

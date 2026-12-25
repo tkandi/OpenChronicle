@@ -14,7 +14,7 @@ import signal
 from collections.abc import Callable
 from contextlib import suppress
 
-from . import paths
+from . import paths, pipeline_health
 from .capture import scheduler as capture_scheduler
 from .capture.privacy_diagnostics import PrivacyDiagnosticsServer
 from .capture.privacy_diagnostics_guard import (
@@ -128,6 +128,8 @@ async def _run(cfg: Config, *, capture_only: bool = False) -> None:
             )
         )
         if not capture_only:
+            if cfg.capture.content_privacy_enabled:
+                tasks.append(asyncio.create_task(pipeline_health.run_forever(cfg), name="pipeline-health"))
             if cfg.reducer.enabled:
                 tasks.append(asyncio.create_task(session_tick.run_retry_tick(cfg), name="session-retry"))
             tasks.append(
