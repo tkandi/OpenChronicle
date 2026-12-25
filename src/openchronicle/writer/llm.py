@@ -11,6 +11,7 @@ from typing import Any
 from .. import content_privacy, privacy_audit, privacy_scope
 from ..config import Config, resolve_api_key
 from ..logger import get
+from . import pa_queue_client
 from ..model_failures import record_model_failure
 
 logger = get("openchronicle.writer")
@@ -68,6 +69,7 @@ def call_llm(
 
         if scope_revision is not None and privacy_scope.load().revision != scope_revision:
             raise content_privacy.PrivacyBlocked("scope_changed")
+        pa_queue_client.add_headers(kwargs, stage, scope_revision)
         response = litellm.completion(**kwargs)
         with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
             return content_privacy.sanitize_response(response, cfg)
@@ -152,7 +154,11 @@ def ping_stage(cfg: Config, stage: str, *, timeout: float = 5.0) -> PingResult:
 
     start = time.monotonic()
     try:
-        litellm.completion(**kwargs)
+        if pa_queue_client.selected(model_cfg.base_url):
+            if not pa_queue_client.probe(model_cfg.base_url, api_key, timeout):
+                raise ValueError("Queue upstream catalogue does not contain pa-agent")
+        else:
+            litellm.completion(**kwargs)
     except Exception as exc:  # noqa: BLE001
         label = type(exc).__name__
         msg = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
