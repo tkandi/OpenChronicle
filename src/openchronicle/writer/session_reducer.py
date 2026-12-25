@@ -23,11 +23,12 @@ This module is called from two places:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -40,6 +41,7 @@ from ..store import entries as entries_mod
 from ..store import files as files_mod
 from ..store import fts
 from ..timeline import store as timeline_store
+from . import llama_cpp
 from . import llm as llm_mod
 
 # Number of preceding entries from the same event-YYYY-MM-DD.md file to show
@@ -196,7 +198,34 @@ def _reduce_window_locked(
                 start_time=session_start, end_time=session_end, is_final=is_final,
             )
 
+    if cfg.model_for("timeline").llama_cpp:
+        scan_end = timeline_store.get_scan_end(conn)
+        closed_end = timeline_store.floor_to_window(window_end, cfg.timeline.window_minutes)
+        if is_final and closed_end < window_end:
+            closed_end += timedelta(minutes=cfg.timeline.window_minutes)
+        if scan_end is None or (is_final and scan_end < closed_end):
+            if is_final:
+                session_store.defer_reduction(
+                    conn, session_id, error="timeline coverage pending",
+                    next_retry_at=datetime.now().astimezone() + timedelta(minutes=1),
+                )
+            return ReduceResult(session_id=session_id, succeeded=False, written=False,
+                                start_time=session_start, end_time=session_end, is_final=is_final)
+        if not is_final:
+            window_end = min(window_end, scan_end)
+            if window_end <= window_start:
+                return ReduceResult(session_id=session_id, succeeded=True, written=False,
+                                    start_time=session_start, end_time=session_end, is_final=False)
+
     blocks = _blocks_for_session(conn, window_start, window_end)
+    coverage_notice = ""
+    if content_privacy.enabled(cfg):
+        from .. import privacy_pending
+        coverage_notice = privacy_pending.loss_notice(window_start, window_end)
+    coverage_only = not blocks and bool(coverage_notice)
+    if coverage_only:
+        blocks = [timeline_store.TimelineBlock(start_time=window_start, end_time=window_end,
+                                               entries=[coverage_notice], capture_count=0)]
     if not blocks:
         if is_final:
             logger.info(
@@ -215,11 +244,25 @@ def _reduce_window_locked(
         )
 
     event_daily_name = _event_daily_name(session_start)
+    window_tag = ""
+    using_llama = cfg.model_for("reducer").llama_cpp
+    if using_llama:
+        digest = hashlib.sha256(f"{window_start.isoformat()}|{window_end.isoformat()}|{is_final}".encode()).hexdigest()[:24]
+        window_tag = f"window:{digest}"
+        previous = _existing_event(conn, event_daily_name, session_id, window_tag)
+        if previous is not None:
+            session_store.set_flush_end(conn, session_id, max(window_end, blocks[-1].end_time))
+            if is_final:
+                session_store.mark_reduced(conn, session_id)
+            return ReduceResult(session_id=session_id, succeeded=True, written=False, entry_id=previous,
+                                path=event_daily_name, start_time=session_start, end_time=session_end,
+                                is_final=is_final)
     try:
-        payload = _call_reducer_llm(
+        payload = ({"summary": coverage_notice, "sub_tasks": ["[OpenChronicle] " + coverage_notice]}
+                   if coverage_only else _call_reducer_llm(
             cfg, blocks, window_start, window_end,
             event_daily_name=event_daily_name,
-        )
+        ))
     except content_privacy.PrivacyBlocked:
         if is_final:
             session_store.mark_privacy_pending(
@@ -244,7 +287,7 @@ def _reduce_window_locked(
                 start_time=session_start, end_time=session_end, is_final=False,
             )
         retry_count = existing.retry_count if existing else 0
-        if retry_count + 1 >= _MAX_RETRIES:
+        if retry_count + 1 >= _MAX_RETRIES and not using_llama:
             logger.warning(
                 "session %s: reducer exhausted %d attempts, writing heuristic fallback",
                 session_id, _MAX_RETRIES,
@@ -253,7 +296,7 @@ def _reduce_window_locked(
             succeeded = False
         else:
             next_retry_at = datetime.now().astimezone() + timedelta(
-                minutes=_RETRY_BACKOFF_MINUTES[retry_count]
+                minutes=_RETRY_BACKOFF_MINUTES[min(retry_count, _MAX_RETRIES - 1)]
             )
             session_store.mark_failed(
                 conn, session_id,
@@ -272,6 +315,8 @@ def _reduce_window_locked(
         succeeded = True
 
     summary = str(payload.get("summary") or "").strip()
+    if coverage_notice and coverage_notice not in summary:
+        summary += "\n\n" + coverage_notice
     sub_tasks = [
         str(t).strip() for t in (payload.get("sub_tasks") or []) if str(t).strip()
     ]
@@ -301,6 +346,8 @@ def _reduce_window_locked(
         sub_tasks=sub_tasks,
         heuristic=not succeeded,
         is_final=is_final,
+        window_tag=window_tag,
+        event_day=session_start if using_llama else None,
     )
 
     last_block_end = blocks[-1].end_time
@@ -528,36 +575,85 @@ def _call_reducer_llm(
     event_daily_name: str,
 ) -> dict[str, Any] | None:
     preceding_text = _load_preceding_entries(event_daily_name, _PRECEDING_ENTRY_LIMIT)
-    prompt = load_prompt("session_reduce.md").format(
-        start_time=_format_time(start_time),
-        end_time=_format_time(end_time),
-        block_count=len(blocks),
-        capture_count=sum(b.capture_count for b in blocks),
-        blocks_text=_format_blocks(blocks),
-        preceding_text=preceding_text,
-        event_daily_name=event_daily_name,
-    )
-    try:
-        resp = llm_mod.call_llm(
-            cfg, "reducer",
-            messages=[{"role": "user", "content": prompt}],
-            json_mode=True,
+    using_llama = cfg.model_for("reducer").llama_cpp
+    if using_llama and len(preceding_text.encode()) > 6_000:
+        references = "\n".join(line for line in preceding_text.splitlines() if line.startswith("### ["))
+        preceding_text = references[:3_000] + "\nEarlier entry bodies remain in event-daily."
+    template = load_prompt("session_reduce.md")
+
+    def run(batch):
+        start = max(start_time, batch[0].start_time) if batch is not blocks else start_time
+        end = min(end_time, batch[-1].end_time) if batch is not blocks else end_time
+        prompt = template.format(
+            start_time=_format_time(start), end_time=_format_time(end), block_count=len(batch),
+            capture_count=sum(b.capture_count for b in batch), blocks_text=_format_blocks(batch),
+            preceding_text=preceding_text, event_daily_name=event_daily_name,
         )
-        text = llm_mod.extract_text(resp).strip()
-        if not text:
+        if content_privacy.enabled(cfg):
+            from .. import privacy_pending
+            notice = privacy_pending.loss_notice(start, end)
+            if notice:
+                prompt += "\n\n数据完整性说明：" + notice + " 只总结实际存在的记录，不补全缺失活动。"
+        response = llm_mod.call_llm(cfg, "reducer", messages=[{"role": "user", "content": prompt}], json_mode=True)
+        data = json.loads(llm_mod.extract_text(response).strip() or "null")
+        if not using_llama:
+            return data if isinstance(data, dict) else None
+        if (not isinstance(data, dict) or not isinstance(data.get("summary"), str)
+                or not isinstance(data.get("sub_tasks"), list) or not data["sub_tasks"]
+                or not all(isinstance(task, str) and task.strip() for task in data["sub_tasks"])):
+            raise llama_cpp.RouteError("reducer returned no valid sub-tasks")
+        return data
+
+    def divide(block):
+        if len(block.entries) > 1:
+            mid = len(block.entries) // 2
+            return replace(block, entries=block.entries[:mid]), replace(block, entries=block.entries[mid:])
+        if not block.entries or len(block.entries[0]) <= 256:
             return None
-        data = json.loads(text)
-        if isinstance(data, dict):
-            return data
-        return None
+        entry = block.entries[0]
+        parts = llama_cpp.split_text(entry)
+        if parts is None:
+            return None
+        app = re.match(r"^\[[^\]\n]{1,100}\]", entry)
+        continuation = (app.group() + " (continued) " if app else "(continued) ") + parts[1]
+        return replace(block, entries=[parts[0]]), replace(block, entries=[continuation])
+
+    try:
+        if not using_llama:
+            return run(blocks)
+        results = list(llama_cpp.batches(blocks, run, divide))
+        sub_tasks = list(dict.fromkeys(task for r in results for task in r["sub_tasks"]))
+        sub_tasks.extend(_missing_timeline_links(blocks, sub_tasks))
+        return {
+            "summary": "\n\n".join(dict.fromkeys(r["summary"].strip() for r in results if r["summary"].strip())),
+            "sub_tasks": sub_tasks,
+        }
     except content_privacy.PrivacyBlocked:
         raise
     except json.JSONDecodeError as exc:
         logger.warning("reducer: malformed JSON from LLM: %s", exc)
         return None
     except Exception as exc:  # noqa: BLE001
-        logger.warning("reducer: LLM call failed: %s", exc)
+        logger.warning("reducer: LLM call failed (%s)", type(exc).__name__)
         return None
+
+
+def _missing_timeline_links(blocks: list[timeline_store.TimelineBlock], tasks: list[str]) -> list[str]:
+    seen = set()
+    retained = []
+    for block in blocks:
+        for entry in block.entries:
+            source = re.match(r"^\[([^\]\n]{1,120})\]", entry)
+            if not source:
+                continue
+            app = source.group(1)
+            for url in re.findall(r'https?://[^\s<>"“”‘’）】，。；、]+', entry):
+                url = url.rstrip("),.;，。；]")
+                if (app, url) in seen or any(f", {app}]" in text and url in text for text in tasks):
+                    continue
+                seen.add((app, url))
+                retained.append(f"[{block.start_time:%H:%M}-{block.end_time:%H:%M}, {app}] 时间线来源：{url}")
+    return retained
 
 
 def _heuristic_payload(
@@ -606,6 +702,22 @@ def _ensure_event_daily_file(conn: sqlite3.Connection, name: str, *, day: str) -
     )
 
 
+def _existing_event(conn: sqlite3.Connection, name: str, session_id: str, tag: str) -> str | None:
+    path = files_mod.memory_path(name)
+    with files_mod.file_lock(path):
+        if not path.exists():
+            return None
+        parsed = files_mod.read_file(path)
+        for entry in parsed.entries:
+            if tag not in entry.tags or f"sid:{session_id}" not in entry.tags:
+                continue
+            if not conn.execute("SELECT 1 FROM entries WHERE path=? AND id=?", (name, entry.id)).fetchone():
+                fts.insert_entry(conn, id=entry.id, path=name, prefix="event", timestamp=entry.timestamp,
+                                 tags=" ".join(entry.tags), content=entry.body, superseded=0)
+            return entry.id
+    return None
+
+
 def _append_event_entry(
     conn: sqlite3.Connection,
     *,
@@ -616,9 +728,11 @@ def _append_event_entry(
     sub_tasks: list[str],
     heuristic: bool,
     is_final: bool,
+    window_tag: str = "",
+    event_day: datetime | None = None,
 ) -> tuple[str, str]:
-    day = start_time.strftime("%Y-%m-%d")
-    name = _event_daily_name(start_time)
+    day = (event_day or start_time).strftime("%Y-%m-%d")
+    name = _event_daily_name(event_day or start_time)
     _ensure_event_daily_file(conn, name, day=day)
 
     marker = "" if is_final else " [flush]"
@@ -635,6 +749,8 @@ def _append_event_entry(
     body = "\n".join(body_parts)
 
     tags = ["session", f"sid:{session_id}"]
+    if window_tag:
+        tags.append(window_tag)
     if not is_final:
         tags.append("flush")
     if heuristic:

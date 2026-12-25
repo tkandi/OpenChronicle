@@ -180,6 +180,9 @@ class SessionConfig:
     max_session_hours: int = 2
     # Wall-clock interval between check_cuts() ticks
     tick_seconds: int = 30
+    # With the shared llama.cpp slot, pace ended-session retries while
+    # the timeline is over 30 minutes behind. Zero uses normal cadence.
+    backlog_retry_interval_minutes: int = 0
     # Incremental flush inside an active session: every flush_minutes, the
     # reducer runs over any newly-closed timeline blocks since the last flush
     # and appends a partial entry to event-YYYY-MM-DD.md. The terminal

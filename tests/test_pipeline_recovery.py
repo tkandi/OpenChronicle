@@ -189,6 +189,22 @@ def test_health_notifies_once_for_unchanged_loss_and_tracks_recovery(cfg, monkey
     assert (paths.runtime_dir()/"pipeline-health.json").stat().st_mode & 0o077 == 0
 
 
+def test_empty_session_with_known_loss_writes_gap_without_inventing_activity(cfg, monkeypatch):
+    start = datetime.now(UTC) - timedelta(hours=2)
+    end = start + timedelta(minutes=5)
+    with privacy_pending._db() as conn, conn:
+        privacy_pending._record_loss(conn, "expired", start.timestamp(), end.timestamp(), 4)
+    monkeypatch.setattr(content_privacy, "sanitize_payload", lambda payload, *a, **kw: payload)
+    monkeypatch.setattr(session_reducer, "_call_reducer_llm", lambda *a, **kw: pytest.fail("LLM should not invent missing activity"))
+    with fts.cursor() as conn:
+        session_store.insert(conn, session_store.SessionRow(id="gap", start_time=start, end_time=end, status="ended"))
+    result = session_reducer.reduce_session(cfg, session_id="gap", start_time=start, end_time=end)
+    assert result.succeeded and result.written
+    with fts.cursor() as conn:
+        content = conn.execute("SELECT content FROM entries").fetchone()[0]
+        assert "不能据此推断没有活动" in content
+
+
 def test_historical_outage_warning_preserves_uncertain_gap_location(cfg):
     start = datetime.now(UTC) - timedelta(days=2)
     end = start + timedelta(hours=3)

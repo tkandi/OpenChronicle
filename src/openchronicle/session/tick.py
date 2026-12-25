@@ -19,11 +19,13 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta
+from time import monotonic
 
 from .. import content_privacy
 from ..config import Config
 from ..logger import get
 from ..store import fts
+from ..timeline import store as timeline_store
 from ..writer import classifier as classifier_mod
 from ..writer import session_reducer
 from . import store as session_store
@@ -100,14 +102,27 @@ def retry_once(cfg: Config) -> int:
     return 1
 
 
+def _defer_backlog_retry(cfg: Config, elapsed: float) -> bool:
+    interval = cfg.session.backlog_retry_interval_minutes * 60
+    if interval <= 0 or elapsed >= interval or not cfg.model_for("timeline").llama_cpp:
+        return False
+    with fts.cursor() as conn:
+        cursor = timeline_store.get_scan_end(conn)
+    return cursor is not None and datetime.now().astimezone() - cursor > timedelta(minutes=30)
+
+
 async def run_retry_tick(cfg: Config) -> None:
     """Check due summary/classification work every minute, one item per pass."""
     logger.info("session retry loop started (every 60s, one job per pass)")
+    last_retry = monotonic()
     while True:
         await asyncio.sleep(60)
         try:
+            if await asyncio.to_thread(_defer_backlog_retry, cfg, monotonic() - last_retry):
+                continue
             count = await asyncio.to_thread(retry_once, cfg)
             if count:
+                last_retry = monotonic()
                 logger.info("session retry pass completed: jobs=%d", count)
         except asyncio.CancelledError:
             raise
@@ -143,6 +158,11 @@ def build_manager(cfg: Config) -> SessionManager:
 
         if not cfg.reducer.enabled:
             logger.info("reducer disabled — session %s stored without reduce", session_id)
+            return
+
+        if cfg.model_for("reducer").llama_cpp:
+            # The regular retry worker consumes the durable ended rows one
+            # at a time, after closed timeline windows can cover the session.
             return
 
         session_reducer.reduce_session_async(
@@ -272,7 +292,7 @@ async def run_classifier_tick(cfg: Config, manager: SessionManager) -> None:
                     "classifier tick %s: committed with no writes", session_id,
                 )
 
-            if result.committed or result.skipped_reason:
+            if result.committed or (result.skipped_reason and not cfg.model_for("classifier").llama_cpp):
                 with fts.cursor() as conn:
                     session_store.set_classified_end(conn, session_id, now)
         except asyncio.CancelledError:
@@ -301,7 +321,7 @@ async def run_daily_safety_net(cfg: Config, manager: SessionManager) -> None:
             await asyncio.sleep(wait)
             logger.info("daily safety-net tick: force-ending open session + reducing pending rows")
             await asyncio.to_thread(manager.force_end, reason="daily-safety-net")
-            if cfg.reducer.enabled:
+            if cfg.reducer.enabled and not cfg.model_for("reducer").llama_cpp:
                 # Give the just-force-ended session's async reducer thread a
                 # chance to finish before the catch-up pass would re-process it.
                 await asyncio.sleep(2)

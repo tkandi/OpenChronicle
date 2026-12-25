@@ -169,10 +169,15 @@ def mark_failed(
 
 def mark_privacy_pending(conn: sqlite3.Connection, session_id: str, *, next_retry_at: datetime) -> None:
     """Keep the window retryable without spending the external model retry budget."""
+    defer_reduction(conn, session_id, error="content privacy inspection pending", next_retry_at=next_retry_at)
+
+
+def defer_reduction(
+    conn: sqlite3.Connection, session_id: str, *, error: str, next_retry_at: datetime,
+) -> None:
     conn.execute(
         "UPDATE sessions SET status='failed', next_retry_at=?, last_error=?, updated_at=? WHERE id=?",
-        (next_retry_at.isoformat(), "content privacy inspection pending",
-         datetime.now().astimezone().isoformat(), session_id),
+        (next_retry_at.isoformat(), error, datetime.now().astimezone().isoformat(), session_id),
     )
 
 

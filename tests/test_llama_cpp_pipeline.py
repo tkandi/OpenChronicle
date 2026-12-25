@@ -171,3 +171,17 @@ def test_repeated_capture_reference_keeps_time_and_full_evidence_in_each_split(t
     assert "https://example.invalid/other" in "\n".join(block.entries)
     assert "完整原文" in "\n".join(block.entries)
     assert load_prompt("timeline_block.md").index("Authorship guard") < load_prompt("timeline_block.md").index("{start_time}")
+
+def test_terminal_retry_is_bounded_and_resumes_after_timeline_catches_up(tmp_path,monkeypatch):
+    monkeypatch.setenv("OPENCHRONICLE_ROOT",str(tmp_path))
+    paths.ensure_dirs()
+    conf=_config()
+    with fts.cursor() as conn:
+        timeline_store.set_scan_end(conn,session_tick.datetime.now().astimezone()-timedelta(hours=2))
+    assert not session_tick._defer_backlog_retry(conf,60)
+    conf.session.backlog_retry_interval_minutes=30
+    assert session_tick._defer_backlog_retry(conf,60)
+    assert not session_tick._defer_backlog_retry(conf,1800)
+    with fts.cursor() as conn:
+        timeline_store.set_scan_end(conn,session_tick.datetime.now().astimezone()-timedelta(minutes=15))
+    assert not session_tick._defer_backlog_retry(conf,60)
