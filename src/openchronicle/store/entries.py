@@ -45,6 +45,13 @@ def _ensure_prefix(path_name: str) -> str:
     return files_mod.validate_prefix(path_name)
 
 
+def check_catalog(conn, path):
+    rows = [r[0] for r in conn.execute("SELECT path FROM files")
+            if files_mod.identity(r[0]) == files_mod.identity(path.name)]
+    if rows and (rows != [path.name] or not path.is_file()):
+        raise ValueError("unresolved catalog identity, reconcile offline first")
+
+
 def create_file(
     conn: sqlite3.Connection, *, name: str, description: str, tags: list[str]
 ) -> Path:
@@ -56,25 +63,28 @@ def create_file(
     # deciding to create the same file don't both pass the check and have
     # the second clobber the first's freshly written content.
     with files_mod.file_lock(path):
+        path = files_mod.memory_path(name)
+        check_catalog(conn, path)
         if path.exists():
             raise FileExistsError(f"{path.name} already exists")
 
-        fm = files_mod.default_frontmatter(description=description, tags=tags)
-        files_mod.write_file(path, fm, body="")
-        fts.upsert_file(
-            conn,
-            fts.FileRow(
-                path=path.name,
-                prefix=prefix,
-                description=description,
-                tags=" ".join(tags),
-                status="active",
-                entry_count=0,
-                created=fm["created"],
-                updated=fm["updated"],
-                needs_compact=0,
-            ),
-        )
+        with _indexed_write(conn, path):
+            fm = files_mod.default_frontmatter(description=description, tags=tags)
+            files_mod.write_file(path, fm, body="")
+            fts.upsert_file(
+                conn,
+                fts.FileRow(
+                    path=path.name,
+                    prefix=prefix,
+                    description=description,
+                    tags=" ".join(tags),
+                    status="active",
+                    entry_count=0,
+                    created=fm["created"],
+                    updated=fm["updated"],
+                    needs_compact=0,
+                ),
+            )
     logger.info("created file: %s", path.name)
     return path
 
@@ -136,17 +146,19 @@ def append_entry(
     # write — both writes claim "+1 entry" but only one entry survives
     # while the FTS index keeps both, leaving file/index inconsistent.
     with files_mod.file_lock(path):
+        path = files_mod.memory_path(name)
+        check_catalog(conn, path)
         if path.exists():
             if create_description is not None and not check_duplicate:
                 raise FileExistsError(f"{path.name} already exists")
-            previous = path.read_text() if check_duplicate else None
-            post = frontmatter.loads(previous) if previous is not None else frontmatter.load(path)
+            previous = path.read_text()
+            post = frontmatter.loads(previous)
             if check_duplicate:
                 _check_duplicate(conn, path, post.content, body)
             if create_description is not None:
                 raise FileExistsError(f"{path.name} already exists")
             index_transaction = (
-                _indexed_write(conn, path, previous) if check_duplicate else contextlib.nullcontext()
+                _indexed_write(conn, path, previous)
             )
         else:
             if create_description is None:
@@ -158,7 +170,7 @@ def append_entry(
         current = post.content.rstrip()
         new_block = f"\n\n{heading}\n{body}\n" if current else f"{heading}\n{body}\n"
         post.content = current + new_block
-        post.metadata["entry_count"] = int(post.metadata.get("entry_count", 0)) + 1
+        post.metadata["entry_count"] = len(files_mod._parse_entries(post.content))
         post.metadata["updated"] = files_mod.today()
 
         # Soft limit check
@@ -220,6 +232,8 @@ def supersede_entry(
     # readers from seeing a state where the file has the new entry but
     # FTS still doesn't (or vice versa).
     with files_mod.file_lock(path):
+        path = files_mod.memory_path(name)
+        check_catalog(conn, path)
         parsed = files_mod.read_file(path)
         target = next((e for e in parsed.entries if e.id == old_entry_id), None)
         if target is None:
@@ -259,7 +273,8 @@ def supersede_entry(
         # 2) wrap old body in ~~...~~ (only if not already)
         if target.body and not target.body.startswith("~~"):
             striked = "~~" + target.body.strip() + "~~"
-            text = text.replace(target.body, striked, 1)
+            start = text.index(updated_heading if f"superseded-by:{new_id}" not in old_heading else old_heading)
+            text = text[:start] + text[start:].replace(target.body, striked, 1)
 
         # 3) Append the new entry at the end
         body = new_content.strip()
@@ -272,9 +287,9 @@ def supersede_entry(
         # via in-memory parse (frontmatter.loads), so the lock holds across
         # one atomic write rather than two writes with a reload between.
         post = frontmatter.loads(text)
-        post.metadata["entry_count"] = int(post.metadata.get("entry_count", 0)) + 1
+        post.metadata["entry_count"] = len(files_mod._parse_entries(post.content))
         post.metadata["updated"] = files_mod.today()
-        transaction = _indexed_write(conn, path, previous) if check_duplicate else contextlib.nullcontext()
+        transaction = _indexed_write(conn, path, previous)
         with transaction:
             files_mod.atomic_write_text(path, frontmatter.dumps(post) + "\n")
 
@@ -309,47 +324,67 @@ def supersede_entry(
 
 
 def rebuild_index(conn: sqlite3.Connection) -> tuple[int, int]:
-    """Full rebuild: drop all FTS rows and files rows, re-ingest from Markdown."""
-    conn.execute("DELETE FROM entries")
-    conn.execute("DELETE FROM files")
-    file_count = 0
-    entry_count = 0
-    for path in files_mod.list_memory_files():
+    """Atomically rebuild only when every pre-existing ID remains accounted for."""
+    from ..session.store import processing_lock
+
+    with processing_lock("memory catalog"):
+        conn.execute("SAVEPOINT memory_rebuild")
         try:
-            prefix = _ensure_prefix(path.name)
-        except ValueError as exc:
-            logger.warning("skipping %s: %s", path.name, exc)
-            continue
-        parsed = files_mod.read_file(path)
-        fts.upsert_file(
-            conn,
-            fts.FileRow(
-                path=path.name,
-                prefix=prefix,
-                description=parsed.description,
-                tags=" ".join(parsed.tags),
-                status=parsed.status,
-                entry_count=len(parsed.entries),
-                created=parsed.created,
-                updated=parsed.updated,
-                needs_compact=1 if parsed.needs_compact else 0,
-            ),
-        )
-        file_count += 1
-        for e in parsed.entries:
-            superseded = 1 if (e.superseded_by or _body_is_striked(e.body)) else 0
-            fts.insert_entry(
-                conn,
-                id=e.id,
-                path=path.name,
-                prefix=prefix,
-                timestamp=e.timestamp,
-                tags=" ".join(e.tags),
-                content=_strip_strike(e.body),
-                superseded=superseded,
-            )
-            entry_count += 1
-    return file_count, entry_count
+            parsed_files = {}
+            seen = {}
+            for path in files_mod.list_memory_files():
+                files_mod.validate_prefix(path.name)
+                parsed = files_mod.read_file(path)
+                parsed_files[path.name] = parsed
+                for entry in parsed.entries:
+                    if entry.id in seen:
+                        raise ValueError("duplicate Markdown entry id")
+                    seen[entry.id] = (path.name, entry)
+            if any(r[0] not in parsed_files for r in conn.execute("SELECT path FROM files")):
+                raise ValueError("missing or aliased memory file, reconcile an offline copy first")
+            prior = {}
+            for row in conn.execute("SELECT * FROM entries"):
+                key = row["id"]
+                if (key in prior or key not in seen or row["path"] != seen[key][0]
+                        or not compatible_entry(row, seen[key][1])):
+                    raise ValueError("conflicting or missing memory entry")
+                prior[key] = row
+            conn.execute("DELETE FROM entries")
+            conn.execute("DELETE FROM files")
+            for name, parsed in parsed_files.items():
+                prefix = _ensure_prefix(name)
+                fts.upsert_file(conn, fts.FileRow(
+                    path=name, prefix=prefix, description=parsed.description, tags=" ".join(parsed.tags),
+                    status=parsed.status, entry_count=len(parsed.entries), created=parsed.created,
+                    updated=parsed.updated, needs_compact=int(parsed.needs_compact),
+                ))
+                for e in parsed.entries:
+                    if e.id in prior:
+                        fts.insert_entry(conn, **dict(prior[e.id]))
+                    else:
+                        fts.insert_entry(conn, id=e.id, path=name, prefix=prefix, timestamp=e.timestamp,
+                                         tags=" ".join(e.tags), content=_strip_strike(e.body),
+                                         superseded=int(bool(e.superseded_by or _body_is_striked(e.body))))
+            conn.execute("RELEASE memory_rebuild")
+            return len(parsed_files), len(seen)
+        except BaseException:
+            conn.execute("ROLLBACK TO memory_rebuild")
+            conn.execute("RELEASE memory_rebuild")
+            raise
+
+
+def compatible_entry(row, entry):
+    """Supersede annotations exist only in Markdown. Never reindex over new text."""
+    if row["timestamp"] != entry.timestamp:
+        return False
+    body = entry.body.strip()
+    if row["superseded"] and _body_is_striked(body):
+        body = body[2:-2].strip()
+    if entry.superseded_by and not row["superseded"]:
+        return False
+    original = row["content"].strip()
+    return body == original or (body.startswith(original + "\n<!-- supersedes: ") and
+                                re.fullmatch(r"\n<!-- supersedes: [^\n]+ -->", body[len(original):]))
 
 
 _STRIKE_RE = re.compile(r"~~(.+?)~~", re.DOTALL)

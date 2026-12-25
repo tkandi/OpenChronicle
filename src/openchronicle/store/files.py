@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date
@@ -87,15 +88,45 @@ _lock_registry_lock = threading.Lock()
 _path_locks: dict[str, threading.Lock] = {}
 
 
+def identity(name: str) -> str:
+    """One portable writer and lookup identity. Never silently merge collisions."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
+def lock_key(path: Path) -> str:
+    return str(path.parent.resolve() / identity(path.name))
+
+
+def physical_names(folder: Path) -> dict[str, Path]:
+    if folder.is_symlink():
+        raise ValueError("linked memory directory")
+    names = {}
+    if folder.exists():
+        for p in folder.iterdir():
+            if p.suffix.casefold() != ".md":
+                continue
+            key = identity(p.name)
+            if key in names:
+                raise ValueError("ambiguous memory identity")
+            names[key] = p
+    return names
+
+
+def verified_path(path: Path) -> Path:
+    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+        raise ValueError("unsafe memory link")
+    return path
+
+
 def _lock_for(path: Path) -> threading.Lock:
     """Return the threading.Lock that guards write access to ``path``.
 
-    Resolves the path before keying so a relative and an absolute spelling
+    Normalizes the leaf before keying so a relative and an absolute spelling
     of the same file map to the same lock. ``resolve(strict=False)`` works
     on non-existent paths (the file may not be created yet) and is called
     outside the registry lock so a slow stat doesn't stall other threads.
     """
-    key = str(path.resolve())
+    key = lock_key(path)
     with _lock_registry_lock:
         lock = _path_locks.get(key)
         if lock is None:
@@ -109,7 +140,7 @@ def file_lock(path: Path) -> Iterator[None]:
     """Serialize writers from daemon workers and separate CLI processes."""
     from ..session.store import processing_lock
 
-    with _lock_for(path), processing_lock("memory file " + str(path.resolve())):
+    with processing_lock("memory catalog"), _lock_for(path), processing_lock("memory file " + lock_key(path)):
         yield
 
 ENTRY_HEADING_RE = re.compile(
@@ -146,13 +177,15 @@ def memory_path(name: str) -> Path:
     """Resolve a logical memory filename to an absolute path inside memory_dir()."""
     if "/" in name or "\\" in name:
         raise ValueError(f"memory path must not contain slashes: {name!r}")
-    if not name.endswith(".md"):
+    if not name.casefold().endswith(".md"):
         name = name + ".md"
-    return paths.memory_dir() / name
+    folder = paths.memory_dir()
+    names = physical_names(folder)
+    return verified_path(names.get(identity(name), folder / name))
 
 
 def validate_prefix(name: str) -> str:
-    stem = name.removesuffix(".md")
+    stem = identity(name).removesuffix(".md")
     for p in VALID_PREFIXES:
         if stem.startswith(p) and len(stem) > len(p):
             return p.rstrip("-")
@@ -197,7 +230,7 @@ def read_file(path: Path) -> ParsedFile:
         status=str(fm.get("status", "active")),
         created=str(fm.get("created", "")),
         updated=str(fm.get("updated", "")),
-        entry_count=int(fm.get("entry_count", len(entries)) or 0),
+        entry_count=len(entries),
         needs_compact=bool(fm.get("needs_compact", False)),
         entries=entries,
         raw_frontmatter=fm,
@@ -261,4 +294,4 @@ def update_frontmatter(path: Path, updates: dict[str, Any]) -> None:
 def list_memory_files() -> list[Path]:
     if not paths.memory_dir().exists():
         return []
-    return sorted(p for p in paths.memory_dir().iterdir() if p.suffix == ".md" and p.name != "index.md")
+    return sorted(verified_path(p) for k, p in physical_names(paths.memory_dir()).items() if k != "index.md")

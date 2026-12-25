@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import paths
+from . import files as memory_files
 from ..logger import get
 
 logger = get("openchronicle.store")
@@ -111,6 +112,7 @@ def connect(db_path: Path | None = None) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path, isolation_level=None, timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.create_function("memory_key", 1, memory_files.identity, deterministic=True)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     # Make the auto-checkpoint pages explicit (this is also the SQLite default).
@@ -178,7 +180,10 @@ def upsert_file(conn: sqlite3.Connection, row: FileRow) -> None:
 
 
 def get_file(conn: sqlite3.Connection, path: str) -> FileRow | None:
-    r = conn.execute("SELECT * FROM files WHERE path=?", (path,)).fetchone()
+    rows = conn.execute("SELECT * FROM files WHERE memory_key(path)=memory_key(?)", (path,)).fetchall()
+    if len(rows) > 1:
+        raise ValueError("unresolved memory aliases")
+    r = rows[0] if rows else None
     return _to_file_row(r) if r else None
 
 
@@ -202,7 +207,9 @@ def list_files(
 
 
 def set_needs_compact(conn: sqlite3.Connection, path: str, value: bool) -> None:
-    conn.execute("UPDATE files SET needs_compact=? WHERE path=?", (1 if value else 0, path))
+    row = get_file(conn, path)
+    if row:
+        conn.execute("UPDATE files SET needs_compact=? WHERE path=?", (1 if value else 0, row.path))
 
 
 def files_needing_compact(conn: sqlite3.Connection) -> list[str]:
@@ -237,6 +244,8 @@ def insert_entry(
     content: str,
     superseded: int = 0,
 ) -> None:
+    if conn.execute("SELECT 1 FROM entries WHERE id=? LIMIT 1", (id,)).fetchone():
+        raise sqlite3.IntegrityError("duplicate memory id")
     conn.execute(
         """
         INSERT INTO entries(id, path, prefix, timestamp, tags, content, superseded)
@@ -295,7 +304,7 @@ def search(
     if path_patterns:
         path_clauses = []
         for pat in path_patterns:
-            path_clauses.append("path GLOB ?")
+            path_clauses.append("memory_key(path) GLOB memory_key(?)")
             args.append(pat)
         clauses.append("(" + " OR ".join(path_clauses) + ")")
     if since is not None:

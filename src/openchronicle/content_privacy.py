@@ -419,7 +419,7 @@ def resolve_memory_path(value: str) -> str:
     for candidate in query_variants(value):
         try:
             if files.memory_path(candidate).exists():
-                return candidate
+                return files.memory_path(candidate).name
         except ValueError:
             continue
     return value

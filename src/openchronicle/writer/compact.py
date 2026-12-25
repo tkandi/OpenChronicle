@@ -113,6 +113,8 @@ def compact_file(cfg: Config, conn: sqlite3.Connection, *, name: str) -> Compact
     # can take tens of seconds; reducers/classifiers may append while it runs.
     # Overwriting after a stale read would silently drop those new entries.
     with files_mod.file_lock(path):
+        path = files_mod.memory_path(name)
+        entries_mod.check_catalog(conn, path)
         try:
             current = path.read_text()
         except FileNotFoundError:
@@ -129,6 +131,16 @@ def compact_file(cfg: Config, conn: sqlite3.Connection, *, name: str) -> Compact
                 "file changed during compact — retry later",
             )
 
+        before = files_mod._parse_entries(frontmatter.loads(original).content)
+        by_id = {e.id: e for e in before}
+        incoming = {e.id: e for e in compacted_entries}
+        indexed = list(conn.execute("SELECT * FROM entries WHERE path=?", (path.name,)))
+        if (len(by_id) != len(before) or len(incoming) != len(compacted_entries)
+                or not using_llama and set(incoming) != set(by_id)
+                or any(r["id"] not in by_id or not entries_mod.compatible_entry(r, by_id[r["id"]])
+                       for r in indexed)):
+            return CompactResult(name, False, before_tokens, before_tokens, len(before_unique),
+                                 len(before_unique), 1.0, "entry identity conflict")
         # Re-ingest this file's entries into FTS while still holding the same
         # file lock. A durable flag keeps a crash between rename and commit
         # eligible for re-indexing from the authoritative Markdown.
@@ -137,6 +149,13 @@ def compact_file(cfg: Config, conn: sqlite3.Connection, *, name: str) -> Compact
         replaced = False
         conn.execute("SAVEPOINT compact_file_fts")
         try:
+            # Preserve evidence of allowed duplicate merges and earlier versions.
+            if original != new_text:
+                conn.execute("""CREATE TABLE IF NOT EXISTS compact_history(
+                             path TEXT, digest TEXT, markdown TEXT, PRIMARY KEY(path,digest))""")
+                import hashlib
+                conn.execute("INSERT OR IGNORE INTO compact_history VALUES(?,?,?)",
+                             (path.name, hashlib.sha256(original.encode()).hexdigest(), original))
             fts.delete_entries_for(conn, path.name)
             fts.upsert_file(
                 conn,
