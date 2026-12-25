@@ -192,3 +192,56 @@ def test_no_implicit_remote_or_private_authority():
     for url in ("https://example.invalid/v1", "http://127.0.0.1:1234/v1?token=fake"):
         with pytest.raises(ValueError):
             relay.Upstream({"base_url": url})
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_explicit_dependency_does_not_block_independent_jobs(s, monkeypatch, confirm):
+    now = relay.time.time()
+    monkeypatch.setattr(relay.time, "time", lambda: now)
+    first = add(s)
+    child = s.submit("f" * 64, "off", b"dependent", after=first)
+    with pytest.raises(relay.Refused):
+        s.submit("f" * 64, "off", b"dependent")
+    with pytest.raises(relay.Refused):
+        s.submit("d" * 64, "off", b"bad", after="e" * 64)
+    third = add(s, 3)
+    s.upstream.answer = (429, b"", 60)
+    s.process(s.store.claim())
+    row = s.store.claim()
+    assert row["id"] == third
+    s.process(row)
+    assert s.store.claim() is None
+    now += 61
+    s.upstream.answer = Fake().answer if confirm else (502, b"", 0)
+    s.process(s.store.claim())
+    if confirm:
+        assert s.store.claim()["id"] == child
+    else:
+        assert s.store.claim()["id"] == third
+        assert s.store.get(child)["phase"] == "quarantined"
+
+
+def test_https_requires_independent_exact_pin(monkeypatch):
+    settings = dict(base_url="https://example.invalid/v1", key="fixture",
+                    approved_https_host="example.invalid")
+    with pytest.raises(ValueError):
+        relay.Upstream(settings)
+    with pytest.raises(ValueError):
+        relay.Upstream(settings, "invalid")
+    monkeypatch.setattr(httpx, "Client", lambda **kw: kw)
+    http = relay.Upstream(settings, "example.invalid").http
+    assert http["verify"] and not http["follow_redirects"] and not http["trust_env"]
+
+
+def test_legacy_hold_survives_cold_restart_and_ledger(s):
+    key = add(s)
+    hold = s.store.path.parent / "hold-upstream"
+    hold.touch()
+    with closing(s.store.connect()) as db, db:
+        db.execute("DELETE FROM delivery")
+    for _ in range(2):
+        new = service(s.store.path.parent)
+        assert new.store.claim() is None
+        assert new.store.get(key)["phase"] == "quarantined"
+        assert new.store.get(key)["state"] == "queued"
+        assert hold.is_file()

@@ -95,6 +95,8 @@ class Store:
             """)
             db.execute("PRAGMA foreign_keys=ON")
             initialize(db)
+            db.execute("""CREATE TABLE IF NOT EXISTS dependencies(
+                       child TEXT PRIMARY KEY REFERENCES jobs(id), parent TEXT NOT NULL REFERENCES jobs(id))""")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -136,13 +138,16 @@ class Store:
             if not db.execute("DELETE FROM relay_breaker WHERE slot=1 AND opened=?", (opened,)).rowcount:
                 raise ValueError("Breaker changed")
 
-    def enqueue(self, job_id, digest, revision, payload):
+    def enqueue(self, job_id, digest, revision, payload, *, after=None):
         now = time.time()
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("""SELECT digest,privacy_revision,phase FROM jobs
                 LEFT JOIN delivery ON id=job_id WHERE id=?""", (job_id,)).fetchone()
             if existing:
+                prior = db.execute("SELECT parent FROM dependencies WHERE child=?", (job_id,)).fetchone()
+                if (prior[0] if prior else None) != after:
+                    raise Refused(409, "Dependency changed")
                 if (existing["digest"] != digest or existing["privacy_revision"] != revision
                         or existing["phase"] not in ("ready", "leased", "done", "failed")):
                     raise Refused(409, "Job identity or delivery requires review")
@@ -153,6 +158,13 @@ class Store:
                 raise Refused(409, "Prior delivery requires review")
             if self.blocked(db):
                 raise Refused(503, "Queue suspended")
+            if after is not None:
+                # Only earlier jobs may be predecessors, so cycles cannot be formed.
+                parent = db.execute("""SELECT phase,reason,privacy_revision FROM jobs
+                                     JOIN delivery ON id=job_id WHERE id=?""", (after,)).fetchone()
+                if (not parent or parent["privacy_revision"] != revision or parent["reason"] == "legacy"
+                        or parent["phase"] not in ("done", "ready", "leased")):
+                    raise Refused(409, "Predecessor unavailable")
             total = db.execute("SELECT count(*) FROM delivery WHERE phase IN ('ready','leased')").fetchone()[0]
             if total >= MAX_QUEUE:
                 raise Refused(429, "Background queue is full")
@@ -160,15 +172,28 @@ class Store:
                        "VALUES(?,?,?,?,'queued',?,?)", (job_id, digest, revision, payload, now, now))
             db.execute("INSERT INTO delivery VALUES(?,'ready','new',NULL,?,?)", (job_id, digest, revision))
 
+            if after is not None:
+                db.execute("INSERT INTO dependencies VALUES(?,?)", (job_id, after))
+
     def claim(self):
         now = time.time()
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if self.blocked(db):
                 return None
+            db.execute("""UPDATE delivery SET phase='quarantined',reason='dependency'
+                WHERE phase='ready' AND job_id IN (
+                  SELECT child FROM dependencies JOIN delivery p ON parent=p.job_id
+                  JOIN jobs j ON j.id=parent WHERE p.phase IN ('unknown','quarantined','failed')
+                  OR (p.phase='expired' AND j.state!='done'))""")
             row = db.execute("""SELECT j.*,d.original_digest,d.original_scope FROM jobs j
                 JOIN delivery d ON j.id=d.job_id WHERE state='queued' AND phase='ready'
-                AND available_at<=? ORDER BY available_at,seq LIMIT 1""", (now,)).fetchone()
+                AND available_at<=? AND NOT EXISTS (
+                  SELECT 1 FROM dependencies x WHERE x.child=j.id AND NOT EXISTS (
+                    SELECT 1 FROM delivery p JOIN jobs prior ON prior.id=p.job_id
+                    WHERE p.job_id=x.parent AND prior.state='done' AND prior.response_status=200
+                    AND prior.privacy_revision=j.privacy_revision AND p.phase IN ('done','expired')))
+                ORDER BY available_at,seq LIMIT 1""", (now,)).fetchone()
             if row is None:
                 return None
             if (row["attempts"] >= MAX_TRIES or now - row["submitted_at"] > MAX_AGE
@@ -241,14 +266,14 @@ class Store:
 
 
 class Upstream:
-    def __init__(self, settings):
+    def __init__(self, settings, approved_https_host=None):
         import httpx
         base = settings["base_url"].rstrip("/")
         url = urlsplit(base)
         local = url.scheme == "http" and url.hostname == "127.0.0.1" and url.port is not None
-        approved = settings.get("approved_https_host")
+        approved = approved_https_host
         secure = (url.scheme == "https" and approved and url.hostname == approved
-                 and url.port in (None, 443))
+                 and re.fullmatch(r"[a-z0-9.-]+", approved) and url.port in (None, 443))
         if (not (local or secure) or url.path not in ("/openchronicle/v1", "/v1") or url.username
                 or url.password or url.query or url.fragment):
             raise ValueError("Unexpected inference upstream")
@@ -297,14 +322,14 @@ class Service:
         except Exception:
             raise Refused(503, "OpenChronicle privacy settings are temporarily unavailable") from None
 
-    def submit(self, supplied_key, rev, payload):
+    def submit(self, supplied_key, rev, payload, *, after=None):
         if not SCOPE_FORMAT.fullmatch(rev or "") or rev != self.current_revision():
             raise Refused(409, "OpenChronicle privacy settings changed. Rebuild this request before retrying")
         if not KEY_FORMAT.fullmatch(supplied_key or ""):
             raise Refused(400, "Stable OpenChronicle job key is required")
         digest = hashlib.sha256(payload).hexdigest()
         job_id = hmac.digest(self.secret, supplied_key.encode(), "sha256").hex()
-        self.store.enqueue(job_id, digest, rev, payload)
+        self.store.enqueue(job_id, digest, rev, payload, after=after)
         self.notify()
         return job_id
 
@@ -462,7 +487,8 @@ class Handler(BaseHTTPRequestHandler):
             if payload.get("stream", False) is not False:
                 raise Refused(400, "The OpenChronicle offline queue uses non-streaming completions")
             revision = self.headers.get("X-OC-Privacy-Revision", "")
-            job_id = self.service.submit(self.headers.get("Idempotency-Key", ""), revision, encode(payload))
+            job_id = self.service.submit(self.headers.get("Idempotency-Key", ""), revision, encode(payload),
+                                         after=self.headers.get("X-OC-After-Job"))
             if self.path == "/v1/queue/jobs":
                 self.reply(202, encode({"id": job_id}), job_id)
                 return
@@ -505,7 +531,7 @@ def serve(args):
     if len(secret) < 32 or len(credentials["key"]) < 16:
         raise ValueError("The loopback and upstream credentials must be provisioned")
     store = Store(args.state, args.replay_seconds)
-    upstream = Upstream(credentials)
+    upstream = Upstream(credentials, args.approved_https_host)
     service = Service(store, upstream, lambda: scope_revision(args.openchronicle_config),
                       secret, args.wait_seconds, args.retry_min_seconds)
     # Fail fast on unavailable privacy configuration before accepting any work.
@@ -550,6 +576,7 @@ def main():
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--credentials", type=Path, required=True)
     parser.add_argument("--openchronicle-config", type=Path, required=True)
+    parser.add_argument("--approved-https-host", help="Exact independently approved HTTPS host")
     parser.add_argument("--port", type=int, default=18747)
     parser.add_argument("--wait-seconds", type=float, default=180)
     parser.add_argument("--retry-min-seconds", type=float, default=5)
