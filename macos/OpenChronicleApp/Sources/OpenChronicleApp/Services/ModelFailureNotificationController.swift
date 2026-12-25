@@ -17,6 +17,7 @@ final class ModelFailureNotificationController: ObservableObject {
 
   private let notificationCenter: UNUserNotificationCenter
   private let userDefaults: UserDefaults
+  private let probe: RuntimeProbe
   private var reader: ModelFailureEventReader
   private var pendingEvents: [ModelFailureEvent] = []
   private var started = false
@@ -29,6 +30,7 @@ final class ModelFailureNotificationController: ObservableObject {
   ) {
     self.notificationCenter = notificationCenter
     self.userDefaults = userDefaults
+    probe = RuntimeProbe(paths: paths)
     reader = ModelFailureEventReader(fileURL: paths.modelFailureEvents)
     if userDefaults.object(forKey: Self.enabledKey) == nil {
       userDefaults.set(true, forKey: Self.enabledKey)
@@ -123,8 +125,12 @@ final class ModelFailureNotificationController: ObservableObject {
     }
   }
 
+  private func isCurrent(_ event: ModelFailureEvent) -> Bool {
+    event.stage != "privacy" || probe.allowsPrivacyNotification(timestamp: event.timestamp, message: event.message)
+  }
+
   private func enqueueOrDeliver(_ event: ModelFailureEvent) {
-    guard isEnabled else { return }
+    guard isEnabled, isCurrent(event) else { return }
     if canDeliver {
       deliver(event)
       return
@@ -178,6 +184,8 @@ final class ModelFailureNotificationController: ObservableObject {
   }
 
   private func deliver(_ event: ModelFailureEvent) {
+    // Authorization can finish after recovery, a config change, or sleep.
+    guard isCurrent(event) else { return }
     let content = UNMutableNotificationContent()
     content.title = event.notificationTitle
     content.body = event.notificationBody

@@ -85,6 +85,10 @@ async def _run(cfg: Config, *, capture_only: bool = False) -> None:
     tasks: list[asyncio.Task] = []
     done_task: asyncio.Task | None = None
     try:
+        if not cfg.capture.content_privacy_enabled:
+            # No periodic health task runs while disabled.
+            with suppress(OSError):
+                pipeline_health.check_once(cfg)
         lease_manager = DiagnosticsLeaseManager(paths.privacy_diagnostics_guard())
         loaded_guard = lease_manager.load()
         normal_protection_enabled = cfg.capture.screenshot_privacy_mode != "off"

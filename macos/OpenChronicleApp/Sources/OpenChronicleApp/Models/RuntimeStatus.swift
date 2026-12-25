@@ -78,11 +78,11 @@ struct RuntimeProbe {
   let paths: RuntimePaths
   var fileManager: FileManager = .default
 
-  func snapshot(managedPID: Int32?) -> RuntimeSnapshot {
+  func snapshot(managedPID: Int32?, now: Date = Date()) -> RuntimeSnapshot {
     let pid = readPID()
     let running = pid.map(Self.isProcessAlive) ?? false
     let capture = latestCaptureFromLog()
-    let pipeline = pipelineHealth()
+    let pipeline = pipelineHealth(now: now)
     let owner: RuntimeOwner
     if !running {
       owner = .stopped
@@ -178,14 +178,106 @@ struct RuntimeProbe {
     return formatter.date(from: timestamp)
   }
 
-  private func pipelineHealth() -> (state: String?, pending: Int) {
+  // Older snapshots don't identify the config revision. Only recognize a literal
+  // capture switch there, ignoring comments, quoted values and multiline strings.
+  private static let tomlLiterals = try! NSRegularExpression(
+    pattern: #"#.*|"""(?:\\[\s\S]|(?!""")[\s\S])*"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'[^']*'"#
+  )
+
+  private func legacyInspectionEnabled() -> Bool {
+    guard let text = try? String(contentsOf: paths.configFile, encoding: .utf8) else { return false }
+    let clean = NSMutableString(string: text)
+    let range = NSRange(location: 0, length: clean.length)
+    for match in Self.tomlLiterals.matches(in: text, range: range).reversed() {
+      let token = clean.substring(with: match.range)
+      let name = String(token.dropFirst().dropLast())
+      let isKey = name == "capture" || name == "content_privacy_enabled"
+      clean.replaceCharacters(in: match.range, with: token.hasPrefix("#") ? "" : (isKey ? name : "_"))
+    }
+    var section = ""
+    for raw in (clean as String).split(whereSeparator: \.isNewline) {
+      let line = raw.filter { !$0.isWhitespace }
+      if line.hasPrefix("[") { section = line; continue }
+      let flag = "content_privacy_enabled=true"
+      if section == "[capture]" && line == flag { return true }
+      if section.isEmpty {
+        if line == "capture." + flag { return true }
+        if line.hasPrefix("capture={"), line.hasSuffix("}") {
+          let fields = line.dropFirst("capture={".count).dropLast()
+          return !fields.contains("{") && fields.split(separator: ",").contains(Substring(flag))
+        }
+      }
+    }
+    return false
+  }
+
+  private struct PipelineHealth: Decodable {
+    struct Alert: Decodable {
+      let code: String
+      let message: String
+      var valid: Bool {
+        ["privacy_unavailable", "queue_expiring", "queue_capacity", "records_lost"].contains(code)
+          && !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      }
+    }
+    let time: Double
+    let state: String
+    let pending: Int
+    let alerts: [Alert]
+    let configRevision: Int64?
+
+    enum Keys: String, CodingKey { case time, state, pending_count, alerts, config_mtime_ns }
+
+    init(from decoder: Decoder) throws {
+      let fields = try decoder.container(keyedBy: Keys.self)
+      time = try fields.decode(Double.self, forKey: .time)
+      state = try fields.decode(String.self, forKey: .state)
+      pending = fields.contains(.pending_count) ? try fields.decode(Int.self, forKey: .pending_count) : 0
+      alerts = fields.contains(.alerts) ? try fields.decode([Alert].self, forKey: .alerts) : []
+      configRevision = try fields.decodeIfPresent(Int64.self, forKey: .config_mtime_ns)
+    }
+  }
+
+  private func modified(_ url: URL) -> Int64? {
+    var info = stat()
+    guard stat(url.path, &info) == 0 else { return nil }
+    return Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
+  }
+
+  private func pipelineHealth(now: Date) -> (state: String?, pending: Int, alerts: [PipelineHealth.Alert]) {
     let url = paths.runtimeDirectory.appendingPathComponent("pipeline-health.json")
-    guard let data = try? Data(contentsOf: url), data.count < 32_000,
-      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let timestamp = value["time"] as? Double,
-      (0..<180).contains(Date().timeIntervalSince1970 - timestamp)
-    else { return (nil, 0) }
-    return (value["state"] as? String, value["pending_count"] as? Int ?? 0)
+    let unknown: (String?, Int, [PipelineHealth.Alert]) = (nil, 0, [])
+    guard let modifiedAt = modified(url),
+      let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size < 32_000,
+      let data = try? Data(contentsOf: url), data.count < 32_000,
+      let value = try? JSONDecoder().decode(PipelineHealth.self, from: data)
+    else { return unknown }
+    let config = modified(paths.configFile)
+    // The producer already parsed this exact TOML revision. Do not run a CLI on every menu poll.
+    if let revision = value.configRevision {
+      guard revision == config else {
+        return legacyInspectionEnabled() ? unknown : ("disabled", 0, [])
+      }
+      if value.state == "disabled" { return ("disabled", 0, []) }
+    } else if !legacyInspectionEnabled() {
+      return ("disabled", 0, [])
+    }
+    guard (config ?? 0) <= modifiedAt, (modified(paths.pidFile) ?? 0) <= modifiedAt,
+      value.time > 0, (0..<180).contains(now.timeIntervalSince1970 - value.time),
+      ["ready", "blocked"].contains(value.state), value.pending >= 0,
+      value.alerts.allSatisfy(\.valid)
+    else { return unknown }
+    return (value.state, value.pending, value.alerts)
+  }
+
+  func allowsPrivacyNotification(timestamp: String, message: String, now: Date = Date()) -> Bool {
+    guard let sent = ISO8601DateFormatter().date(from: timestamp),
+      (0..<180).contains(now.timeIntervalSince(sent))
+    else { return false }
+    let current = pipelineHealth(now: now)
+    return current.alerts.contains {
+      $0.message == message && ($0.code != "privacy_unavailable" || current.state == "blocked")
+    }
   }
 }
 

@@ -79,3 +79,33 @@ def test_login_rejects_oversize_input(console_client):
     cfg, client = console_client
     response = client.post("/privacy/api/login", content=b"x"*2000, headers={"Origin":privacy_console.origin(cfg)})
     assert response.status_code == 400
+
+
+@pytest.mark.parametrize("hours", [24, 168])
+def test_disabled_console_reports_policy_without_creating_history(console_client, ac_root, hours):
+    cfg, client = console_client
+    cfg.capture.content_privacy_retention_hours = hours
+    login(cfg, client)
+    path = ac_root / "private/content-privacy/pending.sqlite3"
+    assert not path.exists()
+    pipeline = client.get("/privacy/api/summary").json()["pipeline"]
+    assert pipeline["health"]["state"] == "disabled"
+    assert pipeline["capture_queue"]["retention_hours"] == hours
+    assert not path.exists()
+
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_bytes(b"unreadable synthetic database")
+    queue = client.get("/privacy/api/summary").json()["pipeline"]["capture_queue"]
+    assert queue["unavailable"] and "expired" not in queue and "count" not in queue
+    assert queue["retention_hours"] == hours
+    assert path.read_bytes() == b"unreadable synthetic database"
+
+
+def test_console_rechecks_disabled_flag_after_configuration_edit(console_client, ac_root):
+    cfg, client = console_client
+    cfg.capture.content_privacy_enabled = True
+    login(cfg, client)
+    (ac_root / "config.toml").write_text("[capture]\ncontent_privacy_enabled = false\n")
+    pipeline = client.get("/privacy/api/summary").json()["pipeline"]
+    assert pipeline["health"]["state"] == "disabled" and not pipeline["content_privacy_enabled"]
+    assert not (ac_root / "private/content-privacy/pending.sqlite3").exists()

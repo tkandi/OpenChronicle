@@ -438,8 +438,18 @@ async def test_daemon_privacy_mode_off_bypasses_background_monitor(
     cfg.capture.screenshot_privacy_mode = "off"
     cfg.mcp.auto_start = False
 
+    runtime = ac_root / "runtime"
+    runtime.mkdir(exist_ok=True)
+    prior = runtime / "pipeline-health.json"
+    cache = runtime / "content-privacy-status.json"
+    prior.write_text(json.dumps({"time": 123, "state": "blocked", "pending_count": 7}))
+    cache.write_text(json.dumps({"time": 123, "state": "inspection_failed"}))
+
     await daemon_mod._run(cfg, capture_only=True)
 
+    assert json.loads(prior.read_text())["state"] == "disabled"
+    assert json.loads(cache.read_text())["state"] == "disabled"
+    assert not (ac_root / "private/content-privacy/pending.sqlite3").exists()
     assert manager.load_calls == 1
     assert seen_monitor is None
     assert session.force_end_calls == ["daemon-shutdown"]

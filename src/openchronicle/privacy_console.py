@@ -173,9 +173,16 @@ async def _read_json(request: Request, *, limit: int = 1024):
 
 
 def pipeline_status(cfg):
-    result = {"capture_paused": capture_is_paused(), "capture_queue": privacy_pending.stats(cfg),
-              "health": pipeline_health.read(),
-              "content_privacy_enabled": content_privacy.enabled(cfg), "images_omitted": content_privacy.enabled(cfg)}
+    # A long-lived console may still hold the configuration from startup.
+    if paths.config_file().is_file():
+        from .config import load
+        cfg = load()
+    enabled = content_privacy.enabled(cfg)
+    queue = privacy_pending.stats(cfg) if enabled else privacy_pending.saved_stats(cfg)
+    queue.setdefault("retention_hours", privacy_pending.retention_seconds(cfg) // 3600)
+    result = {"capture_paused": capture_is_paused(), "capture_queue": queue,
+              "health": pipeline_health.read(cfg, queue=queue),
+              "content_privacy_enabled": enabled, "images_omitted": enabled}
     try:
         scope = privacy_scope.load().metadata()
         result["protection_scope"] = {k: scope[k] for k in ("mode", "unknown_action", "member_count", "unrelated_count")}

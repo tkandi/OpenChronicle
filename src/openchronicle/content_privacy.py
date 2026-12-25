@@ -215,9 +215,14 @@ def _rpc(payload: dict, timeout: float, cfg: Any = None) -> dict:
 
 
 def status(cfg: Any = None) -> dict:
+    from . import pipeline_health, privacy_pending
+
     if not enabled(cfg):
-        return {"enabled": False, "state": "disabled"}
-    from . import privacy_pending
+        result = {"enabled": False, "state": "disabled"}
+        saved = privacy_pending.saved_stats(cfg)
+        if saved:
+            result["pending"] = saved
+        return result
     try:
         pending = privacy_pending.stats(cfg)
     except Exception:
@@ -232,14 +237,9 @@ def status(cfg: Any = None) -> dict:
                 k: v for k, v in result["metrics"].items()
                 if k in {"requests", "cache_hits", "busy", "timeouts", "failures"} and type(v) is int
             }
-        try:
-            raw = (paths.runtime_dir() / "content-privacy-status.json").read_text()
-            latest = json.loads(raw) if len(raw) < 1024 else {}
-            if (latest.get("state") != "ready" and isinstance(latest.get("time"), (int, float))
-                    and 0 <= time.time() - latest["time"] < 300):
-                info.update(state="blocked", reason=PrivacyBlocked(latest.get("state", "")).code)
-        except (OSError, ValueError, TypeError):
-            pass
+        failure = pipeline_health.recent_inspection_failure()
+        if failure:
+            info.update(state="blocked", reason=failure)
         return info
     except PrivacyBlocked as exc:
         return {"enabled": True, "state": "blocked", "reason": exc.code,

@@ -13,7 +13,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -159,13 +159,30 @@ def contains(identifier: str | None) -> bool:
 
 def stats(cfg: Any = None) -> dict:
     """Inspect queue metadata without expiring records as a side effect."""
-    ttl = retention_seconds(cfg)
     with _db() as conn, conn:
-        count, size, oldest = conn.execute("SELECT count(*),coalesce(sum(length(payload)),0),min(ts) FROM pending").fetchone()
-        state = dict(conn.execute("SELECT key,value FROM state"))
-        expiring = conn.execute("SELECT count(*) FROM pending WHERE ts<=?", (time.time()-ttl+6*3600,)).fetchone()[0]
-        losses = [dict(zip(("start", "end", "count", "reason"), row, strict=True)) for row in conn.execute("SELECT start,end,count,reason FROM losses ORDER BY end DESC LIMIT 30")]
-        located = conn.execute("SELECT coalesce(sum(count),0) FROM losses").fetchone()[0]
+        return _stats(conn, cfg)
+
+
+def saved_stats(cfg: Any = None) -> dict:
+    """Report existing queue history while disabled, without creating or pruning a vault."""
+    path = paths.root() / "private" / "content-privacy" / "pending.sqlite3"
+    try:
+        path.stat()
+        with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            return _stats(conn, cfg)
+    except FileNotFoundError:
+        return {}
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return {"unavailable": True}
+
+
+def _stats(conn, cfg):
+    ttl = retention_seconds(cfg)
+    count, size, oldest = conn.execute("SELECT count(*),coalesce(sum(length(payload)),0),min(ts) FROM pending").fetchone()
+    state = dict(conn.execute("SELECT key,value FROM state"))
+    expiring = conn.execute("SELECT count(*) FROM pending WHERE ts<=?", (time.time()-ttl+6*3600,)).fetchone()[0]
+    losses = [dict(zip(("start", "end", "count", "reason"), row, strict=True)) for row in conn.execute("SELECT start,end,count,reason FROM losses ORDER BY end DESC LIMIT 30")]
+    located = conn.execute("SELECT coalesce(sum(count),0) FROM losses").fetchone()[0]
     return {"count": count, "bytes": size, "oldest": oldest,
             "expired": int(state.get("expired", 0)), "evicted": int(state.get("evicted", 0)),
             "recovery_floor": state.get("recovery_floor"), "generation": int(state.get("generation", 0)),

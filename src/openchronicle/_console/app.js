@@ -45,22 +45,32 @@ function chart(stats){
   for(const index of [0,Math.floor(points.length/3),Math.floor(points.length*2/3),points.length-1]){const d=new Date(points[index].time*1000);$("chart-labels").append(node("span",state.hours===168?d.toLocaleDateString("zh-CN",{month:"numeric",day:"numeric"}):d.toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit",hour12:false})));}
 }
 function labelBars(labels){const target=$("labels");const values=Object.entries(labels||{}).filter(([k,v])=>labelNames[k]&&v>0).sort((a,b)=>b[1]-a[1]);if(!values.length){empty(target,"尚无命中片段记录");return;}const max=Math.max(...values.map(v=>v[1]));target.replaceChildren();for(const[k,v]of values){const row=node("div",undefined,"label-row");row.append(node("span",labelNames[k]));const bar=node("progress");bar.max=max;bar.value=v;row.append(bar,node("b",number(v)));target.append(row);}}
+function renderPipelineHealth(p){
+  const h=p.health||{},q=p.capture_queue||{},age=Date.now()/1000-h.time;
+  const disabled=p.content_privacy_enabled===false;
+  const validAlert=a=>a&&["privacy_unavailable","queue_expiring","queue_capacity","records_lost"].includes(a.code)&&typeof a.message==="string"&&a.message.trim();
+  const fresh=Number.isFinite(h.time)&&h.time>0&&age>=0&&age<180&&["ready","blocked"].includes(h.state)
+    &&(h.pending_count===undefined||(Number.isSafeInteger(h.pending_count)&&h.pending_count>=0))
+    &&(h.alerts===undefined||(Array.isArray(h.alerts)&&h.alerts.every(validAlert)));
+  const badge=$("pipeline-health");
+  badge.textContent=disabled?"隐私检查已关闭":!fresh?"流水线状态待刷新":h.state==="blocked"?"隐私检查暂不可用，采集正在加密排队":q.count?"隐私检查已连接，正在处理积压":"隐私检查已连接";
+  badge.className=disabled||!fresh?"badge":`badge ${h.state==="ready"&&!q.count?"good":"warning"}`;
+}
 function renderSummary(data){
   const s=data.statistics||{};const p=data.pipeline||{};state.pipeline=p;
   if(data.csrf)state.csrf=data.csrf;
   if(s.available){$("stat-requests").textContent=number(s.requests);$("stat-rule-checks").textContent=`本机规则检查 ${number(s.rule_checks)} 次`;$("stat-blocked").textContent=number(s.blocked);$("stat-p95").textContent=duration(s.p95_ms);$("stat-p50").textContent=`成功请求 P50 ${duration(s.p50_ms)}`;$("stat-chars").textContent=s.characters>=10000?`${(s.characters/10000).toFixed(1)} 万`:number(s.characters);$("stat-cache").textContent=`缓存命中 ${number(s.cache_hits)} 次`;chart(s);labelBars(s.labels);}
   else notice("请求统计暂不可用；检测保护仍按当前配置运行。");
-  const q=p.capture_queue||{};$("queue-count").textContent=number(q.count);$("queue-size").textContent=`加密队列 ${q.bytes<1048576?`${((q.bytes||0)/1024).toFixed(1)} KiB`:`${((q.bytes||0)/1048576).toFixed(1)} MiB`}`;$("summary-count").textContent=number(p.summaries_pending);$("classifier-count").textContent=number(p.classifications_pending);
+  const q=p.capture_queue||{};$("queue-count").textContent=q.unavailable?"—":number(q.count);$("queue-size").textContent=q.unavailable?"历史队列状态暂不可用":`加密队列 ${q.bytes<1048576?`${((q.bytes||0)/1024).toFixed(1)} KiB`:`${((q.bytes||0)/1048576).toFixed(1)} MiB`}`;$("summary-count").textContent=number(p.summaries_pending);$("classifier-count").textContent=number(p.classifications_pending);
   $("capture-state").textContent=p.capture_paused?"采集已暂停":"采集已开启";$("capture-state").className=`badge ${p.capture_paused?"warning":"good"}`;$("capture-toggle").textContent=p.capture_paused?"恢复采集":"暂停采集";$("capture-toggle").dataset.action=p.capture_paused?"capture_resume":"capture_pause";
-  $("queue-note").textContent=`保留 ${number(q.retention_hours||24)} 小时 · 最早记录 ${dateTime(q.oldest)} · 下次过期 ${dateTime(q.next_expiry)} · 6 小时内到期 ${number(q.expiring_within_6h)} 条 · 累计过期 ${number(q.expired)} 条 · 容量淘汰 ${number(q.evicted)} 条`;
-  const h=p.health||{},healthFresh=h.time&&Date.now()/1000-h.time<180;
-  $("pipeline-health").textContent=!healthFresh?"流水线状态待刷新":h.state!=="ready"?"隐私检查暂不可用，采集正在加密排队":q.count?"隐私检查已连接，正在处理积压":"隐私检查已连接";
-  $("pipeline-health").className=`badge ${healthFresh&&h.state==="ready"&&!q.count?"good":"warning"}`;
+  const retention=`保留 ${number(q.retention_hours??24)} 小时`;
+  $("queue-note").textContent=q.unavailable?retention+" · 历史队列状态暂不可用":retention+` · 最早记录 ${dateTime(q.oldest)} · 下次过期 ${dateTime(q.next_expiry)} · 6 小时内到期 ${number(q.expiring_within_6h)} 条 · 累计过期 ${number(q.expired)} 条 · 容量淘汰 ${number(q.evicted)} 条`;
+  renderPipelineHealth(p);
   $("pipeline-freshness").textContent=`最新采集 ${p.capture_latest||"—"} · 时间线 ${p.timeline_latest||"—"} · 记忆写入 ${p.memory_latest||"—"}`;
   const lossLines=(q.loss_ranges||[]).map(r=>`${dateTime(r.start)} 至 ${dateTime(r.end)}：区间内记录丢失 ${number(r.count)} 条`);
   if(q.unlocated_losses)lossLines.push(`另有 ${number(q.unlocated_losses)} 条历史丢失未记录精确区间。`);
   if(q.historical_loss_window)lossLines.push(`曾发生丢失的服务中断范围：${dateTime(q.historical_loss_window.start)} 至 ${dateTime(q.historical_loss_window.end)}，缺口在此范围内的精确位置未知`);
-  $("loss-ranges").textContent=lossLines.length?`${lossLines.join("；")}。缺失记录不能作为没有活动的依据。`:"尚无已记录的采集缺口。";
+  $("loss-ranges").textContent=q.unavailable?"历史缺口暂不可用":lossLines.length?`${lossLines.join("；")}。缺失记录不能作为没有活动的依据。`:"尚无已记录的采集缺口。";
   $("updated").textContent=`更新于 ${clock(data.time)} · 统计自 ${dateTime(s.since)}`;$("connection").className="status ready";$("connection").lastChild.textContent=" 本机已连接";
 }
 function detailPairs(target,pairs){target.replaceChildren();for(const[label,value]of pairs)target.append(node("dt",label),node("dd",value??"—"));}
@@ -89,4 +99,10 @@ document.querySelectorAll("[data-action]").forEach(el=>el.addEventListener("clic
 $("confirm-action").addEventListener("click",()=>{$("confirm-dialog").close();if(confirmation)execute(confirmation);confirmation=null;});$("cancel-action").addEventListener("click",()=>{$("confirm-dialog").close();confirmation=null;});$("close-detail").addEventListener("click",()=>$("detail-dialog").close());
 $("period").addEventListener("change",()=>{state.hours=Number($("period").value);state.offset=0;loadLocal();});$("source-filter").addEventListener("change",()=>{state.offset=0;loadRequests();});$("result-filter").addEventListener("change",()=>{state.offset=0;loadRequests();});$("previous").addEventListener("click",()=>{state.offset=Math.max(0,state.offset-50);loadRequests();});$("next").addEventListener("click",()=>{state.offset+=50;loadRequests();});$("refresh").addEventListener("click",()=>{loadLocal();loadService();loadOperations();if(state.page==="reader")globalThis.privacyReader?.refresh();if(state.page==="scope")globalThis.privacyScope?.refresh();});
 (async()=>{const grant=new URLSearchParams(location.hash.slice(1)).get("grant");if(location.hash)history.replaceState(null,"",location.pathname+location.search);if(grant){try{const data=await api("login",{method:"POST",body:{grant}});state.csrf=data.csrf;showConsole();}catch(error){showLogin(error.message);return;}}await loadLocal();if(state.loggedIn){loadService();loadOperations();const view=new URLSearchParams(location.search).get("view");if(["overview","requests","reader","scope","service"].includes(view))page(view);}})();
-setInterval(()=>{if(state.loggedIn&&!document.hidden){loadLocal();loadService();if(state.page==="service")loadOperations();}},5000);
+function refreshHealth(){
+  if(!state.loggedIn||document.hidden)return;
+  if(state.pipeline)renderPipelineHealth(state.pipeline);
+  loadLocal();
+}
+setInterval(()=>{if(state.loggedIn&&!document.hidden){refreshHealth();loadService();if(state.page==="service")loadOperations();}},5000);
+document.addEventListener("visibilitychange", refreshHealth);

@@ -229,7 +229,7 @@ def _status_payload(
     privacy_state = content_privacy.status(cfg)
     if privacy_state["enabled"] and privacy_state["state"] != "ready":
         health_label, health_style = "content privacy blocked (inspection pending)", "yellow"
-    elif privacy_state.get("pending", {}).get("count", 0):
+    elif privacy_state["enabled"] and privacy_state.get("pending", {}).get("count", 0):
         health_label, health_style = "recovering encrypted capture backlog", "yellow"
 
     sessions = {"total": 0, "reduced": 0, "ended": 0, "failed": 0}
@@ -331,7 +331,7 @@ def _status_payload(
         "timeline": timeline,
         "models": models,
         "content_privacy": privacy_state,
-        "pipeline_health": pipeline_health.read(),
+        "pipeline_health": pipeline_health.read(cfg, live=privacy_state),
     }
 
 
@@ -501,13 +501,19 @@ def status(
         "Timeline",
         f"{timeline['blocks']} blocks, last end: {timeline['last_end'] or '(none)'}",
     )
-    queue = payload.get("content_privacy", {}).get("pending", {})
-    if queue:
+    privacy = payload.get("content_privacy", {})
+    if privacy.get("state") == "disabled":
+        table.add_row("Content privacy", "disabled")
+    queue = privacy.get("pending", {})
+    if queue.get("unavailable"):
+        table.add_row("Encrypted queue", "History unavailable")
+    elif queue:
         table.add_row("Encrypted queue", f"{queue['count']} pending; retention {queue['retention_hours']}h; "
                       f"{queue['expiring_within_6h']} expire within 6h")
         table.add_row("Capture losses", f"{queue['expired']} expired, {queue['evicted']} capacity evictions")
     for alert in payload.get("pipeline_health", {}).get("alerts", []):
-        table.add_row("Attention", alert["message"])
+        if alert["code"] != "records_lost":  # Cumulative counters are listed above.
+            table.add_row("Attention", alert["message"])
 
     for stage in ("timeline", "reducer", "classifier", "compact"):
         model = payload["models"][stage]
