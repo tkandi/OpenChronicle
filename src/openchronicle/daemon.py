@@ -27,7 +27,7 @@ from .config import Config
 from .logger import get
 from .session import tick as session_tick
 from .timeline import tick as timeline_tick
-from .writer import llama_cpp
+from .writer import compact, llama_cpp
 
 logger = get("openchronicle.daemon")
 
@@ -134,6 +134,8 @@ async def _run(cfg: Config, *, capture_only: bool = False) -> None:
                 if model.llama_cpp:
                     route = llama_cpp.Route.from_config(model)
                     logger.info("model route stage=%s model=%s endpoint=%s/v1", stage, model.model, route.origin)
+            if cfg.model_for("compact").llama_cpp:
+                tasks.append(asyncio.create_task(compact.run_llama_tick(cfg), name="compact"))
             if cfg.capture.content_privacy_enabled:
                 tasks.append(asyncio.create_task(pipeline_health.run_forever(cfg), name="pipeline-health"))
             if cfg.reducer.enabled:

@@ -134,6 +134,24 @@ def test_timeline_shutdown_preserves_pending_split_window(isolated, monkeypatch)
         assert not timeline_store.has_window(conn, start, end)
 
 
+def test_compact_rejects_merging_different_facts(isolated, monkeypatch):
+    cfg = _config()
+    name = "topic-test.md"
+    with fts.cursor() as conn:
+        entries.create_file(conn, name=name, description="Synthetic", tags=["sample"])
+        first = entries.append_entry(conn, name=name, content="蓝色，十七。", tags=["sample"])
+        entries.append_entry(conn, name=name, content="蓝色，十七。", tags=["sample"])
+        other = entries.append_entry(conn, name=name, content="紫色，十一。", tags=["sample"])
+        path = files.memory_path(name)
+        baseline = path.read_bytes()
+        payload = json.dumps({"groups": [[first, other]]})
+        choice = SimpleNamespace(message=SimpleNamespace(content=payload))
+        monkeypatch.setattr(llm, "call_llm", lambda *_a, **_kw: SimpleNamespace(choices=[choice]))
+        assert not compact.compact_file(cfg, conn, name=name).accepted
+        assert path.read_bytes() == baseline
+        assert conn.execute("SELECT count(*) FROM entries WHERE path=?", (name,)).fetchone()[0] == 3
+
+
 def test_classifier_restarts_at_uncommitted_source_batch(isolated, monkeypatch):
     cfg = _config()
     name = "event-2026-12-08.md"
@@ -272,3 +290,24 @@ def test_classifier_llama_preserves_kv_prefix_in_final_three_rounds(isolated, mo
     round5_tools = [m for m in seen[4][0] if m["role"] == "tool" and m.get("tool_call_id") == "c4_read"]
     assert len(round5_tools) == 1
     assert "unavailable" in round5_tools[0]["content"].lower() or "error" in round5_tools[0]["content"].lower()
+
+
+def test_exact_duplicates_keep_the_first_reference_and_union_of_tags(isolated, monkeypatch):
+    cfg = _config()
+    name = "topic-dedup.md"
+    with fts.cursor() as conn:
+        entries.create_file(conn, name=name, description="Synthetic", tags=["shared"])
+        first = entries.append_entry(conn, name=name, content="保留 verbatim URL", tags=["shared", "one"])
+        second = entries.append_entry(conn, name=name, content="保留 verbatim URL", tags=["shared", "two"])
+        other = entries.append_entry(conn, name=name, content="保留 verbatim URL", tags=["different"])
+        path = files.memory_path(name)
+        original = path.read_text()
+        payload = json.dumps({"groups": [[second, first]]})
+        choice = SimpleNamespace(message=SimpleNamespace(content=payload))
+        monkeypatch.setattr(llm, "call_llm", lambda *_a, **_kw: SimpleNamespace(choices=[choice]))
+        candidate = compact._compact_duplicates(cfg, original)
+        assert path.read_text() == original
+        remaining = {e.id: e for e in files._parse_entries(candidate)}
+        assert set(remaining) == {first, other}
+        assert set(remaining[first].tags) == {"one", "two", "shared"}
+        assert remaining[first].body == remaining[other].body == "保留 verbatim URL"
