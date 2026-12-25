@@ -168,6 +168,13 @@ class WriterConfig:
     dedup_window_hours: int = 24
     cold_start_conservative_hours: int = 0
     max_tool_iterations: int = 12
+    output_language: str = "default"
+
+    def __post_init__(self) -> None:
+        from .prompts import OUTPUT_LANGUAGES
+
+        if self.output_language not in OUTPUT_LANGUAGES:
+            raise ValueError("writer.output_language must be default or zh-CN")
 
 
 @dataclass
@@ -382,6 +389,7 @@ cold_lookback_minutes = 30
 recent_context_blocks = 720    # ~12h of 1-min blocks
 
 [writer]
+output_language = "default" # use "zh-CN" for new Simplified Chinese prose
 soft_limit_tokens = 20000
 hard_limit_tokens = 50000
 dedup_window_hours = 24

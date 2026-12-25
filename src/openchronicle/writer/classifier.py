@@ -481,8 +481,8 @@ def _run_tool_loop_inner(
     event_daily_path: str,
     context: str,
 ) -> ClassifyResult:
-    system = load_prompt("classifier.md")
-    schema = load_prompt("schema.md")
+    system = load_prompt("classifier.md", language=cfg.writer.output_language)
+    schema = load_prompt("schema.md", language=cfg.writer.output_language)
     index = _render_index(conn)
 
     user_msg = (

@@ -61,7 +61,7 @@ def compact_file(cfg: Config, conn: sqlite3.Connection, *, name: str) -> Compact
         if using_llama:
             new_text = _compact_duplicates(cfg, original)
         else:
-            system = load_prompt("compact.md")
+            system = load_prompt("compact.md", language=cfg.writer.output_language)
             user = (
                 "Compress this file. Output the full new Markdown including frontmatter.\n\n"
                 "```markdown\n" + original + "\n```"

@@ -231,7 +231,7 @@ def _timeline_entries(cfg: Config, prompt: str) -> list[str]:
 def _llama_entries(
     cfg: Config, parsed: list[tuple[Path, dict]], start: datetime, end: datetime, stopping: Event | None,
 ):
-    template = load_prompt("timeline_block.md")
+    template = load_prompt("timeline_block.md", language=cfg.writer.output_language)
     sources = []
     apps = set()
     for number, (path, capture) in enumerate(parsed, 1):
@@ -348,7 +348,7 @@ def produce_block_for_window(
         entries, apps_used = _llama_entries(cfg, parsed, start, end, stopping)
     else:
         events_text, apps_used = _format_events(parsed)
-        prompt = load_prompt("timeline_block.md").format(
+        prompt = load_prompt("timeline_block.md", language=cfg.writer.output_language).format(
             start_time=_format_window(start), end_time=_format_window(end),
             capture_count=capture_count, events_text=events_text,
         )

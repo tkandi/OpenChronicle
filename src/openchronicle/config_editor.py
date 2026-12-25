@@ -365,6 +365,11 @@ def validate_mapping(raw: dict[str, Any]) -> None:
         raise ConfigEditorError("classifier.max_input_tokens requires classifier.tokenizer_dir")
 
     writer = _require_section(raw, "writer")
+    if "output_language" in writer:
+        from .prompts import OUTPUT_LANGUAGES
+
+        if writer["output_language"] not in OUTPUT_LANGUAGES:
+            raise ConfigEditorError("writer.output_language must be default or zh-CN")
     if (
         type(writer.get("soft_limit_tokens")) is int
         and type(writer.get("hard_limit_tokens")) is int

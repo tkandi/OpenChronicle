@@ -151,8 +151,9 @@ def _recent_activity(
     }
 
 
-def _get_schema() -> dict[str, Any]:
-    return {"schema": load_prompt("schema.md")}
+def _get_schema(cfg: Config | None = None) -> dict[str, Any]:
+    language = cfg.writer.output_language if cfg is not None else "default"
+    return {"schema": load_prompt("schema.md", language=language)}
 
 
 _SERVER_INSTRUCTIONS = """\
@@ -644,7 +645,7 @@ def build_server(cfg: Config | None = None):
         organized. For normal "look up a fact" flows, use `search` / `list_memories`
         directly.
         """
-        return json.dumps(_get_schema(), ensure_ascii=False)
+        return json.dumps(_get_schema(cfg), ensure_ascii=False)
 
     from ..privacy_console import register
     register(server, cfg)

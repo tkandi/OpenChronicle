@@ -579,7 +579,7 @@ def _call_reducer_llm(
     if using_llama and len(preceding_text.encode()) > 6_000:
         references = "\n".join(line for line in preceding_text.splitlines() if line.startswith("### ["))
         preceding_text = references[:3_000] + "\nEarlier entry bodies remain in event-daily."
-    template = load_prompt("session_reduce.md")
+    template = load_prompt("session_reduce.md", language=cfg.writer.output_language)
 
     def run(batch):
         start = max(start_time, batch[0].start_time) if batch is not blocks else start_time
