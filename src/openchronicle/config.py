@@ -177,6 +177,13 @@ class WriterConfig:
             raise ValueError("writer.output_language must be default or zh-CN")
 
 
+def validate_backlog_retry_interval(minutes: int) -> int:
+    """Zero keeps the normal one-minute retry cadence, including during backlog."""
+    if type(minutes) is not int or minutes < 0:
+        raise ValueError("session.backlog_retry_interval_minutes must be a non-negative integer")
+    return minutes
+
+
 @dataclass
 class SessionConfig:
     # Hard cut: no capture-worthy events for this many minutes
@@ -198,6 +205,9 @@ class SessionConfig:
     # clamped up, to keep LLM cost bounded. (Timeline blocks themselves are
     # 1-min wide, so a 5-min flush consumes ~5 blocks.)
     flush_minutes: int = 5
+
+    def __post_init__(self) -> None:
+        validate_backlog_retry_interval(self.backlog_retry_interval_minutes)
 
 
 @dataclass
@@ -396,6 +406,7 @@ dedup_window_hours = 24
 cold_start_conservative_hours = 0
 
 [session]
+backlog_retry_interval_minutes = 0  # non-negative integer, 0 keeps normal retry cadence
 gap_minutes = 5            # hard cut: idle > 5 min ends the session
 soft_cut_minutes = 3       # soft cut: single unrelated app > 3 min
 max_session_hours = 2      # forced cut at 2h

@@ -75,6 +75,7 @@ EDITABLE_PATHS = {
     "timeline.window_minutes",
     "session.gap_minutes",
     "session.flush_minutes",
+    "session.backlog_retry_interval_minutes",
     "reducer.enabled",
     "classifier.interval_minutes",
     "memory.auto_dormant_days",
@@ -154,6 +155,13 @@ def _validate_string_list(raw: dict[str, Any], key: str, label: str) -> list[str
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ConfigEditorError(f"{label} must be an array of strings")
     return value
+
+
+def _validate_backlog_interval(value: Any) -> None:
+    try:
+        config_mod.validate_backlog_retry_interval(value)
+    except ValueError as exc:
+        raise ConfigEditorError(str(exc)) from None
 
 
 def validate_mapping(raw: dict[str, Any]) -> None:
@@ -347,6 +355,9 @@ def validate_mapping(raw: dict[str, Any]) -> None:
         "memory": {"auto_dormant_days": (0, None)},
         "search": {"default_top_k": (1, None)},
     }
+    session = _require_section(raw, "session")
+    if "backlog_retry_interval_minutes" in session:
+        _validate_backlog_interval(session["backlog_retry_interval_minutes"])
     for section_name, fields in numeric_sections.items():
         section = _require_section(raw, section_name)
         for key, (minimum, maximum) in fields.items():
@@ -488,6 +499,7 @@ def snapshot_payload(path: Path) -> dict[str, Any]:
                 "session": {
                     "gap_minutes": cfg.session.gap_minutes,
                     "flush_minutes": cfg.session.flush_minutes,
+                    "backlog_retry_interval_minutes": cfg.session.backlog_retry_interval_minutes,
                 },
                 "reducer": {"enabled": cfg.reducer.enabled},
                 "classifier": {"interval_minutes": cfg.classifier.interval_minutes},
@@ -600,6 +612,9 @@ def patch_text(text: str, updates: dict[str, Any]) -> str:
 
     lines = text.splitlines(keepends=True)
     for path, value in updates.items():
+        if path == "session.backlog_retry_interval_minutes":
+            # Reject before serialization, which can include the raw value in an error.
+            _validate_backlog_interval(value)
         if value is None and path not in DELETABLE_PATHS:
             raise ConfigEditorError(f"{path} cannot be removed from the common settings form")
         section, key = path.rsplit(".", 1)
@@ -741,5 +756,5 @@ def apply_updates(
         raise ConfigConflictError(
             "config.toml changed after it was loaded; reload Settings before saving"
         )
-    patched = patch_text(current, updates)
+    patched = patch_text(current if path.exists() else config_mod.DEFAULT_CONFIG_TEMPLATE, updates)
     return write_text_atomic(path, patched, expected_sha256=expected_sha256)

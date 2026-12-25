@@ -34,12 +34,16 @@ console = Console()
 
 
 def _init(*, announce: bool = True) -> config_mod.Config:
-    paths.ensure_dirs()
     created = config_mod.write_default_if_missing()
+    try:
+        cfg = config_mod.load()
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="config.toml") from None
+    paths.ensure_dirs()
     if created and announce:
         console.print(f"[green]Created default config at {paths.config_file()}[/green]")
     logger_mod.setup(console=False)
-    return config_mod.load()
+    return cfg
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -1261,8 +1265,10 @@ def config(
 
     from . import config_editor
 
-    paths.ensure_dirs()
-    config_mod.write_default_if_missing()
+    # Validation and rejected edits must not bootstrap a new config.
+    if json_output or privacy_json:
+        paths.ensure_dirs()
+        config_mod.write_default_if_missing()
     p = paths.config_file()
     if json_output:
         sys.stdout.write(

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from time import monotonic
 
 from .. import content_privacy
-from ..config import Config
+from ..config import Config, validate_backlog_retry_interval
 from ..logger import get
 from ..store import fts
 from ..timeline import store as timeline_store
@@ -103,7 +103,7 @@ def retry_once(cfg: Config) -> int:
 
 
 def _defer_backlog_retry(cfg: Config, elapsed: float) -> bool:
-    interval = cfg.session.backlog_retry_interval_minutes * 60
+    interval = validate_backlog_retry_interval(cfg.session.backlog_retry_interval_minutes) * 60
     if interval <= 0 or elapsed >= interval or not cfg.model_for("timeline").llama_cpp:
         return False
     with fts.cursor() as conn:
