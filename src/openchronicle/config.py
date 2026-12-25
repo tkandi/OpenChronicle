@@ -46,6 +46,8 @@ class ModelConfig:
     api_key: str = ""
     api_key_env: str = "OPENAI_API_KEY"
     max_tokens: int | None = None
+    llama_cpp: bool = False
+    max_input_tokens: int | None = None
 
 
 @dataclass
@@ -205,6 +207,8 @@ class ClassifierConfig:
     # terminal classifier still runs at session end over any trailing
     # window that this tick hasn't covered. Clamped to >= 5 minutes.
     interval_minutes: int = 30
+    max_input_tokens: int | None = None
+    tokenizer_dir: str = ""
 
 
 @dataclass

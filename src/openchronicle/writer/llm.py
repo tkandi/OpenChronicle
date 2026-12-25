@@ -1,4 +1,4 @@
-"""litellm wrapper with per-stage model resolution."""
+"""Per-stage inference with shared content privacy checks."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from typing import Any
 from .. import content_privacy, privacy_audit, privacy_scope
 from ..config import Config, resolve_api_key
 from ..logger import get
-from . import pa_queue_client
 from ..model_failures import record_model_failure
+from . import classifier_budget, llama_cpp, pa_queue_client
 
 logger = get("openchronicle.writer")
 
@@ -34,6 +34,8 @@ def call_llm(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
     json_mode: bool = False,
+    tool_choice: str | dict[str, Any] = "auto",
+    reserve_tokens: int = 0,
 ) -> Any:
     """Invoke litellm for the given stage. Returns the raw ModelResponse.
 
@@ -42,10 +44,34 @@ def call_llm(
     scope_revision = privacy_scope.load().revision if content_privacy.enabled(cfg) else None
     with privacy_audit.scope("llm_input", stage) as trace_id:
         messages = content_privacy.sanitize_messages(messages, cfg)
+    model_cfg = cfg.model_for(stage)
+    if stage == "classifier" and not model_cfg.llama_cpp:
+        budget = classifier_budget.load(cfg.classifier)
+        if budget is not None:
+            prepared, tokens = budget.fit(messages, tools)
+            if prepared is not messages:
+                logger.info("classifier input trimmed to %d tokens (limit %d)", tokens, budget.limit)
+            messages = prepared
     if os.environ.get("OPENCHRONICLE_LLM_MOCK") == "1":
         with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
             return content_privacy.sanitize_response(_mock_response(stage, messages, tools, json_mode), cfg)
-    model_cfg = cfg.model_for(stage)
+    def check_scope() -> None:
+        if scope_revision is not None and privacy_scope.load().revision != scope_revision:
+            raise content_privacy.PrivacyBlocked("scope_changed")
+
+    if model_cfg.llama_cpp:
+        try:
+            response = llama_cpp.Route.from_config(model_cfg).complete(
+                stage, messages, tools, tool_choice, json_mode, reserve_tokens, check_scope,
+            )
+            with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
+                return content_privacy.sanitize_response(response, cfg)
+        except (content_privacy.PrivacyBlocked, llama_cpp.ContextLimit):
+            raise
+        except Exception as exc:  # noqa: BLE001
+            record_model_failure(stage=stage, model=model_cfg.model, error=exc)
+            raise
+
     kwargs: dict[str, Any] = {
         "model": model_cfg.model,
         "messages": messages,
@@ -57,7 +83,7 @@ def call_llm(
         kwargs["api_key"] = api_key
     if tools:
         kwargs["tools"] = tools
-        kwargs["tool_choice"] = "auto"
+        kwargs["tool_choice"] = tool_choice
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
     if model_cfg.max_tokens:
@@ -67,8 +93,7 @@ def call_llm(
     try:
         import litellm  # imported lazily to keep CLI startup fast
 
-        if scope_revision is not None and privacy_scope.load().revision != scope_revision:
-            raise content_privacy.PrivacyBlocked("scope_changed")
+        check_scope()
         pa_queue_client.add_headers(kwargs, stage, scope_revision)
         response = litellm.completion(**kwargs)
         with privacy_audit.scope("llm_output", stage, trace_id=trace_id):
@@ -131,6 +156,14 @@ def ping_stage(cfg: Config, stage: str, *, timeout: float = 5.0) -> PingResult:
             stage=stage, model=model_cfg.model, ok=True,
             latency_ms=0, error=None, mocked=True,
         )
+
+    if model_cfg.llama_cpp:
+        start = time.monotonic()
+        try:
+            llama_cpp.Route.from_config(model_cfg).probe(timeout=timeout)
+        except llama_cpp.RouteError as exc:
+            return PingResult(stage, model_cfg.model, False, None, str(exc), False)
+        return PingResult(stage, model_cfg.model, True, int((time.monotonic() - start) * 1000), None, False)
 
     try:
         import litellm  # lazy import — keeps CLI startup fast

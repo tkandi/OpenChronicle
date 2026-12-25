@@ -55,6 +55,8 @@ EDITABLE_PATHS = {
     "models.reducer.model",
     "models.classifier.model",
     "models.compact.model",
+    "classifier.max_input_tokens",
+    "classifier.tokenizer_dir",
     "capture.event_driven",
     "capture.heartbeat_minutes",
     "capture.include_screenshot",
@@ -167,10 +169,10 @@ def validate_mapping(raw: dict[str, Any]) -> None:
             _require_type(section, key, str, f"models.{stage}.{key}")
         if "model" in section and not section["model"].strip():
             raise ConfigEditorError(f"models.{stage}.model cannot be empty")
-        if "max_tokens" in section:
-            value = section["max_tokens"]
-            if type(value) is not int or value < 1:
-                raise ConfigEditorError(f"models.{stage}.max_tokens must be a positive integer")
+        _require_type(section, "llama_cpp", bool, f"models.{stage}.llama_cpp")
+        for key in ("max_tokens", "max_input_tokens"):
+            if key in section and (type(section[key]) is not int or section[key] < 1):
+                raise ConfigEditorError(f"models.{stage}.{key} must be a positive integer")
 
     capture = _require_section(raw, "capture")
     for key in ("event_driven", "include_screenshot", "screenshot_privacy_fail_closed", "content_privacy_enabled"):
@@ -341,7 +343,7 @@ def validate_mapping(raw: dict[str, Any]) -> None:
             "daily_tick_hour": (0, 23),
             "daily_tick_minute": (0, 59),
         },
-        "classifier": {"interval_minutes": (1, None)},
+        "classifier": {"interval_minutes": (1, None), "max_input_tokens": (1, None)},
         "memory": {"auto_dormant_days": (0, None)},
         "search": {"default_top_k": (1, None)},
     }
@@ -356,6 +358,11 @@ def validate_mapping(raw: dict[str, Any]) -> None:
                 minimum=minimum,
                 maximum=maximum,
             )
+
+    classifier = _require_section(raw, "classifier")
+    tokenizer_dir = _require_type(classifier, "tokenizer_dir", str, "classifier.tokenizer_dir")
+    if "max_input_tokens" in classifier and not (tokenizer_dir or "").strip():
+        raise ConfigEditorError("classifier.max_input_tokens requires classifier.tokenizer_dir")
 
     writer = _require_section(raw, "writer")
     if (

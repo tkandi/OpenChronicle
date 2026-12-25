@@ -2,12 +2,6 @@ You are normalizing a short slice of one user's screen activity into a cleaner, 
 
 **Your job is normalization, NOT summarization.** This stage exists to strip UI chrome, collapse duplicate snapshots, and separate independent conversations — NOT to compress content. Authored text, URLs, window titles, file paths, and quoted evidence MUST appear verbatim in your output. Downstream stages rely on this fidelity.
 
-Window: {start_time} to {end_time} ({capture_count} screen-content snapshots from the macOS Accessibility API). Records are ordered chronologically — earlier first. The format of each event: `N. [HH:MM:SS] <App> — <window title> (<bundle>) (URL: ...) [<role>] (editing) title=... len=N: <verbatim value>`, optionally followed by a `| <visible_text>` line. Entries where the user was composing show `(editing)` and a `: <value>` suffix — the quoted value is the user's own typed content.
-
----
-{events_text}
----
-
 ## Anti-hallucination rule — the most important rule in this prompt.
 
 A single window often contains several *independent* interactions even inside a single app — a chat app can show three unrelated conversations (a group chat, a 1:1, a channel); a browser can show three unrelated tabs; an editor can show three unrelated files. Each of these is its own "conversation". People, topics, files, URLs, and quoted content you see inside one conversation MUST NEVER be attributed to a different conversation — not even when they share the same app.
@@ -30,6 +24,7 @@ In chat / IM apps, treat typing in the message composer as participation (focuse
 - Duplicate passive-read snapshots of the same content (same app + same window title + roughly the same visible_text). Collapse into a single entry and note the span, e.g. "read this article for the full window".
 - UI chrome noise: toolbar button labels, empty scaffolding, nav rail contents that don't change, boilerplate frames.
 - Repeated identical `focused_element` snapshots where nothing changed between them.
+- If a snapshot says its content is identical to another snapshot in this request, use that source's full content for the repeated timestamp.
 
 ## Output
 
@@ -84,3 +79,13 @@ Bad output (do NOT do this):
 The bad version threw away the verbatim list content ("milk, eggs, flour, butter"), the URL, and the specific owner / deadline that were visible on the page. Those facts are exactly what downstream reducers need to preserve.
 
 Output only the JSON object, no markdown fences and no surrounding prose.
+
+## Window input
+
+Window: {start_time} to {end_time} ({capture_count} screen-content snapshots from the macOS Accessibility API). Records are ordered chronologically — earlier first. The format of each event: `N. [HH:MM:SS] <App> — <window title> (<bundle>) (URL: ...) [<role>] (editing) title=... len=N: <verbatim value>`, optionally followed by a `| <visible_text>` line. Entries where the user was composing show `(editing)` and a `: <value>` suffix — the quoted value is the user's own typed content.
+
+---
+{events_text}
+---
+
+Return the JSON object for this window.
