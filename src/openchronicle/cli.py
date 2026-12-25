@@ -399,6 +399,21 @@ def pause() -> None:
     console.print("[yellow]Capture paused.[/yellow]")
 
 
+@app.command("privacy-console")
+def privacy_console_command(
+    url_only: bool = typer.Option(False, "--url-only", help="Print a single-use local login URL."),
+) -> None:
+    """Open the local privacy console with a short-lived owner login grant."""
+    import webbrowser
+    from .privacy_console import open_url
+    cfg = _init(announce=False)
+    url = open_url(cfg)
+    if url_only:
+        print(url)
+    elif not webbrowser.open(url):
+        raise typer.Exit(1)
+
+
 @app.command()
 def resume() -> None:
     """Resume capture."""

@@ -14,6 +14,7 @@ final class BackendController: ObservableObject {
   private let probe: RuntimeProbe
   private let locator: BackendLocator
   private var managedProcess: Process?
+  private var consoleProcess: Process?
   private var processLogHandle: FileHandle?
   private var autoStartSuppressed = false
 
@@ -131,6 +132,34 @@ final class BackendController: ObservableObject {
       return
     }
     pollForStop(startAfter: false)
+  }
+
+  func openPrivacyConsole() {
+    guard consoleProcess?.isRunning != true, let command = locator.locate() else { return }
+    let process = Process()
+    process.executableURL = command.executableURL
+    process.arguments = command.argumentsPrefix + ["privacy-console"]
+    var environment = ProcessInfo.processInfo.environment
+    environment["OPENCHRONICLE_ROOT"] = paths.root.path
+    process.environment = environment
+    process.standardOutput = FileHandle.nullDevice
+    process.standardError = FileHandle.nullDevice
+    process.terminationHandler = { [weak self] completed in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if completed.terminationStatus != 0 {
+          self.lastError = "Could not open the Privacy Console."
+        }
+        if self.consoleProcess === completed { self.consoleProcess = nil }
+      }
+    }
+    do {
+      consoleProcess = process
+      try process.run()
+    } catch {
+      consoleProcess = nil
+      lastError = "Could not open the Privacy Console."
+    }
   }
 
   func takeOverBackend() {

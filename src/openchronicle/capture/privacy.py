@@ -188,6 +188,9 @@ def capture_denylist_reason(cfg: CaptureConfig, out: dict[str, Any]) -> str | No
     trigger = out.get("trigger") or {}
     focused = out.get("focused_element") or {}
 
+    if any("OpenChronicle 隐私控制台" in str(value or "") for value in (meta.get("title"), trigger.get("window_title"))):
+        return "privacy_console"
+
     if exact_match(meta.get("app_name"), cfg.deny_app_names):
         return "app_name"
     if exact_match(meta.get("bundle_id"), cfg.deny_bundle_ids):
@@ -210,7 +213,12 @@ def has_visible_window_rules(cfg: CaptureConfig) -> bool:
         cfg.deny_app_names
         or cfg.deny_bundle_ids
         or cfg.deny_window_title_patterns
+        or cfg.content_privacy_enabled
     )
+
+
+def _window_title_rules(cfg: CaptureConfig) -> list[str]:
+    return [*cfg.deny_window_title_patterns, *([re.escape("OpenChronicle 隐私控制台")] if cfg.content_privacy_enabled else [])]
 
 
 def visible_window_denylist_reason(
@@ -245,7 +253,7 @@ def visible_window_rule_matches(
     if (
         window.layer == 0
         and not window.title_available
-        and any(cfg.deny_window_title_patterns)
+        and any(_window_title_rules(cfg))
         and exact_match(window.bundle_id, cfg.protect_unknown_title_bundle_ids)
     ):
         matches.append(
@@ -260,7 +268,7 @@ def visible_window_rule_matches(
     else:
         seen_title_rules: set[str] = set()
         for title in (window.title, window.alternate_title):
-            for rule in _regex_matching_rules(title, cfg.deny_window_title_patterns):
+            for rule in _regex_matching_rules(title, _window_title_rules(cfg)):
                 if rule.casefold() in seen_title_rules:
                     continue
                 seen_title_rules.add(rule.casefold())

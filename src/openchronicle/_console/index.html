@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>OpenChronicle 隐私控制台</title>
+  <link rel="stylesheet" href="/privacy/style.css">
+  <script src="/privacy/app.js" defer></script>
+  <script src="/privacy/reader.js" defer></script>
+  <script src="/privacy/scope.js" defer></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <a class="brand" href="/privacy"><span class="brand-mark">O</span><span>OpenChronicle<small>隐私控制台</small></span></a>
+    <nav aria-label="控制台导航">
+      <button class="nav-item active" data-page="overview"><span>◫</span> 总览</button>
+      <button class="nav-item" data-page="requests"><span>≡</span> 数据请求</button>
+      <button class="nav-item" data-page="reader"><span>▤</span> 本机阅读</button>
+      <button class="nav-item" data-page="scope"><span>◎</span> 保护范围</button>
+      <button class="nav-item" data-page="service"><span>▣</span> ITX 服务</button>
+    </nav>
+    <div class="sidebar-note"><span class="lock-icon">◇</span><strong>只在本机开放</strong><p>只保存请求元数据<br>正文与凭据不进入统计</p></div>
+    <footer>Mac 初筛 · ITX 检测<br><span>检查失败时暂停外发</span></footer>
+  </aside>
+  <main>
+    <header class="topbar"><div><span class="eyebrow">PRIVACY OPERATIONS</span><h1 id="page-title">隐私运行总览</h1></div><div class="top-actions"><span id="connection" class="status"><i></i> 正在连接</span><select id="period" aria-label="统计时间范围"><option value="1">最近 1 小时</option><option value="24" selected>最近 24 小时</option><option value="168">最近 7 天</option></select><button id="refresh" class="button quiet">刷新</button></div></header>
+    <section id="login" class="login-card" hidden><span class="eyebrow">LOCAL ACCESS</span><h2>从 OpenChronicle 应用打开</h2><p>在菜单栏选择 <strong>Privacy Console…</strong>，即可安全登录本机控制台。</p><p class="muted">也可以在终端运行 <code>openchronicle privacy-console</code>。无需填写或复制服务密钥。</p><p id="login-error" role="status"></p></section>
+    <div id="console" hidden>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <section id="overview" class="page">
+        <div class="stats-grid">
+          <article class="stat-card"><span>模型检查请求</span><strong id="stat-requests">—</strong><small id="stat-rule-checks">本机规则检查 — 次</small></article>
+          <article class="stat-card"><span>等待或受阻</span><strong id="stat-blocked">—</strong><small>未完成检查的内容不会外发</small></article>
+          <article class="stat-card"><span>检查耗时 · P95</span><strong id="stat-p95">—</strong><small id="stat-p50">成功请求 P50 —</small></article>
+          <article class="stat-card"><span>检测文本量</span><strong id="stat-chars">—</strong><small id="stat-cache">缓存命中 — 次</small></article>
+        </div>
+        <div class="main-grid">
+          <article class="panel chart-panel"><div class="panel-head"><div><h2>请求与处理趋势</h2><p>按时间汇总模型检查，不包含正文</p></div><div class="legend"><span class="teal-dot">已完成</span><span class="amber-dot">等待／受阻</span></div></div><div id="chart" class="chart" aria-label="请求趋势图"></div><div id="chart-labels" class="chart-labels"></div></article>
+          <article class="panel"><div class="panel-head"><div><h2>ITX 检测节点</h2><p id="node-subtitle">Privacy Filter · 正在读取状态</p></div><span id="node-state" class="badge neutral">连接中</span></div><div class="node-graphic"><span class="chip-icon">PF</span><div><strong id="node-gpu">—</strong><p id="node-version">模型版本 —</p></div></div><div class="resource-row"><span>GPU 显存</span><strong id="gpu-memory">—</strong></div><progress id="gpu-bar" max="100" value="0"></progress><div class="resource-pair"><div><span>CPU</span><strong id="node-cpu">—</strong></div><div><span>主机内存</span><strong id="node-ram">—</strong></div><div><span>GPU 温度</span><strong id="node-temperature">—</strong></div></div><button class="button wide" data-nav="service">查看服务与控制 →</button></article>
+        </div>
+        <article class="panel pipeline-panel"><div class="panel-head"><div><h2>处理进度</h2><p>采集与推理分开运行，离线内容在本机加密排队</p></div><span id="capture-state" class="badge neutral">—</span></div><div class="pipeline"><div><span class="step-number">01</span><strong>本机采集</strong><small>来源保护与规则初筛</small></div><span class="arrow">→</span><div><span class="step-number">02</span><strong>待检查 <b id="queue-count">—</b></strong><small id="queue-size">加密队列 —</small></div><span class="arrow">→</span><div><span class="step-number">03</span><strong>摘要待处理 <b id="summary-count">—</b></strong><small>到期任务自动重试</small></div><span class="arrow">→</span><div><span class="step-number">04</span><strong>分类待处理 <b id="classifier-count">—</b></strong><small>写入记忆后供检索</small></div></div><div class="panel-bottom"><span id="queue-note">队列上限 24 小时 · 128 MiB · 5,000 条</span><div><button id="capture-toggle" class="button quiet" data-action="capture_pause">暂停采集</button><button class="button" data-action="retry_once">重试一条待处理任务</button></div></div></article>
+        <div class="bottom-grid"><article class="panel"><div class="panel-head"><div><h2>敏感片段命中</h2><p>统计替换片段，不代表独立人物或账号数量</p></div></div><div id="labels" class="label-bars"></div></article><article class="panel"><div class="panel-head"><div><h2>最近检查</h2><p>完整记录可按来源与结果筛选</p></div><button class="text-button" data-nav="requests">查看全部 →</button></div><div id="recent" class="recent-list"></div></article></div>
+      </section>
+      <section id="requests" class="page" hidden>
+        <article class="panel"><div class="panel-head"><div><h2>请求记录</h2><p>记录时间、来源、长度、耗时和结果；保留 7 天，最多 50,000 条</p></div><span class="badge neutral">无正文记录</span></div><div class="filters"><select id="source-filter" aria-label="按来源筛选"><option value="all">全部来源</option><option value="capture">采集</option><option value="llm_input">LLM 输入</option><option value="llm_output">LLM 返回</option><option value="mcp">MCP 输出</option><option value="test">自检</option><option value="reader">本机阅读</option><option value="other">其他</option></select><select id="result-filter" aria-label="按结果筛选"><option value="all">全部结果</option><option value="ok">已完成</option><option value="blocked">等待／受阻</option><option value="detector_busy">模型繁忙</option><option value="inspection_timeout">检查超时</option></select><span id="request-total" class="muted">— 条记录</span></div><div class="table-scroll"><table><thead><tr><th>时间</th><th>来源 / 阶段</th><th>检查位置</th><th class="numeric">字符数</th><th>结果</th><th class="numeric">耗时</th><th>命中类别</th><th></th></tr></thead><tbody id="request-rows"></tbody></table></div><div class="pagination"><button id="previous" class="button quiet">上一页</button><span id="page-number" class="muted"></span><button id="next" class="button quiet">下一页</button></div></article>
+      </section>
+      <section id="reader" class="page" hidden>
+        <article class="panel reader-intro"><div><span class="eyebrow">LOCAL READING</span><h2>需要时，读回熟悉的名字</h2><p>打开已保存的记录，默认保留脱敏代号。真实信息只在本机临时显示，保存的正文保持原样。</p></div><span class="badge neutral">不调用模型</span></article>
+        <div class="reader-layout">
+          <article class="panel reader-catalog"><div class="panel-head"><h2>已保存内容</h2><select id="reader-kind" aria-label="阅读内容类型"><option value="summary">会话摘要</option><option value="timeline">时间线</option><option value="memory">长期记忆</option></select></div><div id="reader-records" class="reader-records"></div><div class="pagination"><button id="reader-previous" class="button quiet" disabled>上一页</button><span id="reader-page" class="muted">第 1 页</span><button id="reader-next" class="button quiet" disabled>下一页</button></div></article>
+          <article class="panel reader-document"><div class="panel-head"><div><h2 id="reader-title">选择一条记录</h2><p id="reader-meta">从左侧打开一条已保存的内容</p></div><span id="reader-state" class="badge neutral">代号视图</span></div><div class="reader-actions"><button id="reader-reveal" class="button primary" disabled>显示真实信息（30 秒）</button><button id="reader-hide" class="button" hidden>立即恢复代号</button></div><p id="reader-message" class="muted" role="status">姓名、联系方式等可按需显示；密码和密钥始终保持隐藏。</p><pre id="reader-body" class="reader-body" tabindex="0" aria-label="本机阅读内容">打开后，内容会显示在这里。</pre><div class="reader-boundary">切换窗口、页面或到期后自动恢复代号。缺失的映射继续显示代号；历史记录只做本机规则检查。</div></article>
+        </div>
+      </section>
+      <section id="scope" class="page" hidden>
+        <article class="panel reader-intro"><div><span class="eyebrow">PERSONAL PRIVACY</span><h2>保护自己与家人，保留有用的上下文</h2><p>成员资料只在 Mac 加密保存。模型负责发现候选信息，归属由本机名单和你的确认决定。</p></div><button id="scope-edit" class="button primary">设置受保护成员</button></article>
+        <div class="stats-grid"><article class="stat-card"><span>当前保护模式</span><strong id="scope-mode" class="scope-mode">—</strong><small id="scope-mode-note">正在读取本机设置</small></article><article class="stat-card"><span>受保护成员</span><strong id="scope-members">—</strong><small>本人及已登记的家人</small></article><article class="stat-card"><span>已确认无关的信息</span><strong id="scope-unrelated">—</strong><small>定向模式下，后续相同值保留</small></article><article class="stat-card"><span>归属不确定</span><strong class="scope-mode">暂时隐藏</strong><small>密码、密钥始终隐藏</small></article></div>
+        <article class="panel scope-start"><div><h2>从少数需要保护的信息开始</h2><p id="scope-setup-note">直接登记你和家人的姓名、昵称、电话等，不必先在候选中找到，也不用逐页清空无关项。登记后，即使模型漏检，相同值也会优先保护。</p></div><button id="scope-register" class="button">直接登记成员</button></article>
+        <article class="panel"><div class="panel-head"><div><h2>查找需要保护的信息</h2><p>搜索全部历史候选，或查看与已登记成员相近的项。候选分类可能有误，不能代表归属。</p></div><button id="scope-refresh" class="button quiet">刷新</button></div>
+          <form id="scope-search-form" class="scope-search" autocomplete="off"><label class="scope-field scope-query">姓名、昵称、号码尾号或邮箱片段<input id="scope-query" type="search" maxlength="100" autocomplete="off" spellcheck="false" placeholder="输入已知信息；仅在本机搜索"></label><button class="button primary" type="submit">搜索全库</button><button id="scope-clear" class="button quiet" type="button">清空</button></form>
+          <div class="scope-filters"><label>显示范围<select id="scope-view"><option value="related">与成员有关（推荐）</option><option value="all">全部候选</option><option value="pending">归属待确认</option><option value="protected">已登记保护</option><option value="unrelated">已确认无关</option></select></label><label>候选类型<select id="scope-label"><option value="all">全部类型</option><option value="private_person">姓名</option><option value="private_phone">电话</option><option value="private_email">邮箱</option><option value="private_address">地址</option><option value="account_number">证件或账号</option><option value="private_date">私人日期</option><option value="private_url">私人网址</option></select></label></div>
+          <p id="scope-status" class="muted" role="status"></p><div id="scope-pending" class="scope-pending"></div><div class="pagination"><button id="scope-previous" class="button quiet" disabled>上一页</button><span id="scope-page" class="muted"></span><button id="scope-next" class="button quiet" disabled>下一页</button></div><p class="muted scope-search-note">搜索词不写入网址、日志或历史记录。相近提示仅帮助定位，不会自动放行；真实值仍需点击“本机查看”。</p>
+        </article>
+        <article class="panel boundary-note scope-note"><h2>如何判断归属</h2><p>登记的姓名、昵称、联系方式、地址和证件信息优先保护；与你确认无关的值重合时也优先保护。未知归属继续隐藏，不因未出现在名单中就自动放行。</p><p>确认无关后，相同值及其既有代号可在后续处理时保留或还原；历史文件不会被批量改写。缺少姓名号码的健康、财务等私人事实仍需结合内容屏蔽规则保护。</p></article>
+      </section>
+      <section id="service" class="page" hidden>
+        <article class="panel service-hero"><div><span class="eyebrow">PRIVATE INFERENCE NODE</span><h2>ITX · Privacy Filter</h2><p>通过私有连接管理模型，密钥由 Mac 后台保管。</p><div id="service-description" class="muted">正在读取服务状态…</div></div><div class="service-controls"><button class="button primary" data-action="worker_start">启动模型</button><button class="button" data-action="worker_restart">重新加载模型</button><button class="button danger" data-action="worker_stop">暂停模型</button></div></article>
+        <div class="bottom-grid"><article class="panel"><div class="panel-head"><div><h2>服务详情</h2><p>监督进程独立于模型，模型暂停后仍可管理</p></div></div><dl id="service-details" class="detail-list"></dl></article><article class="panel"><div class="panel-head"><div><h2>管理操作</h2><p>同类操作一次执行一项，重复提交不会重复执行</p></div></div><div id="operations" class="recent-list"></div></article></div>
+        <article class="panel boundary-note"><h2>当前保护边界</h2><p>凭据与已知身份先在 Mac 遮盖，其余文本交给自有 ITX 检测。检查失败时暂停外发；模型不会自动判断所有私人事实。当前未启用图片像素脱敏，新截图继续省略。</p><p>应用、窗口、网址和关键词屏蔽规则，可在 OpenChronicle 应用的设置中管理。</p></article>
+      </section>
+      <footer class="content-footer"><span id="updated">—</span><span>本机控制台 · 统计不包含文本内容</span></footer>
+    </div>
+  </main>
+  <dialog id="detail-dialog"><div class="dialog-head"><h2>检查详情</h2><button class="icon-button" id="close-detail" aria-label="关闭">×</button></div><dl id="request-detail" class="detail-list"></dl><p class="muted">此记录仅含元数据，无法从这里还原检查文本。</p></dialog>
+  <dialog id="confirm-dialog"><h2 id="confirm-title">确认操作</h2><p id="confirm-description"></p><div class="dialog-actions"><button id="cancel-action" class="button quiet">取消</button><button id="confirm-action" class="button primary">确认</button></div></dialog>
+  <dialog id="scope-edit-dialog" class="scope-dialog"><div class="dialog-head"><div><h2>本机保护范围</h2><p class="muted">请直接在这里填写，无需发到聊天中。不要填写密码或 API Key。</p></div><button id="scope-close-edit" class="icon-button" aria-label="关闭设置">×</button></div><label class="scope-field">保护模式<select id="scope-edit-mode"><option value="personal">本人及家人；未知归属暂时隐藏</option><option value="all">隐藏所有检测到的个人信息</option></select></label><div id="scope-member-fields"></div><button id="scope-add-member" class="button">添加家人</button><label class="scope-field scope-unrelated-field">已确认与本人及家人无关的值<textarea id="scope-unrelated-values" rows="4" autocomplete="off" spellcheck="false" placeholder="每行一个姓名、联系方式或其他已确认无关的值；也可留空，在待确认列表逐项处理"></textarea></label><p id="scope-edit-error" class="scope-error" role="status"></p><div class="dialog-actions"><button id="scope-cancel-edit" class="button quiet">取消</button><button id="scope-save" class="button primary">加密保存并生效</button></div></dialog>
+</body>
+</html>

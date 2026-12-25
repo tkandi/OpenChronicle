@@ -12,7 +12,7 @@ from mcp.server import MCPServer
 from starlette.testclient import TestClient
 
 from openchronicle import content_privacy as privacy
-from openchronicle import paths
+from openchronicle import paths, privacy_console
 from openchronicle import privacy_scope as scope
 from openchronicle.config import CaptureConfig, Config
 from openchronicle.writer import llm
@@ -221,6 +221,57 @@ def test_only_explicit_unrelated_aliases_restore_for_later_processing(scoped):
     assert OTHER in result["body"] and old not in result["body"]
     assert protected in result["body"] and unknown in result["body"] and "[SECRET]" in result["body"]
     assert source["body"].startswith(old)
+
+
+def test_scope_console_requires_local_review_before_confirmation(scoped):
+    cfg, _ = scoped
+    server = MCPServer("scope-test")
+    privacy_console.register(server, cfg)
+    app = server.streamable_http_app(stateless_http=True)
+    alias = privacy._alias("private_person", OTHER)
+    with TestClient(app, base_url=privacy_console.origin(cfg), client=("127.0.0.1", 9999)) as client:
+        assert client.get("/privacy/api/scope").status_code == 401
+        grant = privacy_console.open_url(cfg).split("#grant=", 1)[1]
+        login = client.post("/privacy/api/login", json={"grant": grant}, headers={"Origin": privacy_console.origin(cfg)})
+        headers = {"Origin": privacy_console.origin(cfg), "X-OC-CSRF": login.json()["csrf"]}
+        assert client.post("/privacy/api/scope/edit", json={}).status_code == 403
+        policy = household()
+        policy["unrelated"] = []
+        saved = client.post("/privacy/api/scope/save", json={"policy": policy, "revision": "unset"}, headers=headers)
+        assert saved.status_code == 200
+        assert SELF not in saved.text and FAMILY not in saved.text
+        revision = saved.json()["revision"]
+        pending = client.get("/privacy/api/scope/pending")
+        assert pending.status_code == 200 and OTHER not in pending.text
+        body = {"alias": alias, "revision": revision, "proof": "", "action": "unrelated", "member_id": ""}
+        assert client.post("/privacy/api/scope/confirm", json=body, headers=headers).status_code == 403
+        shown = client.post("/privacy/api/scope/reveal", json={"alias": alias, "revision": revision}, headers=headers)
+        assert shown.status_code == 200 and shown.json()["value"] == OTHER
+        assert shown.headers["cache-control"] == "no-store"
+        body["proof"] = shown.json()["proof"]
+        assert client.post("/privacy/api/scope/confirm", json=body, headers={**headers, "Origin": "https://outside.invalid"}).status_code == 403
+        confirmed = client.post("/privacy/api/scope/confirm", json=body, headers=headers)
+        assert confirmed.status_code == 200 and confirmed.json()["unrelated_count"] == 1
+        assert client.post("/privacy/api/scope/confirm", json=body, headers=headers).status_code == 409
+        assert OTHER not in client.get("/privacy/api/operations").text
+        client.cookies.clear()
+        login = client.post("/privacy/api/login", json={"grant": privacy_console.open_url(cfg).split("#grant=", 1)[1]}, headers={"Origin": privacy_console.origin(cfg)})
+        headers["X-OC-CSRF"] = login.json()["csrf"]
+        assert client.post("/privacy/api/scope/confirm", json=body, headers=headers).status_code == 403
+
+
+def test_policy_payload_is_not_echoed_on_errors(scoped):
+    cfg, _ = scoped
+    server = MCPServer("scope-errors")
+    privacy_console.register(server, cfg)
+    with TestClient(server.streamable_http_app(stateless_http=True), base_url=privacy_console.origin(cfg), client=("127.0.0.1", 9988)) as client:
+        grant = privacy_console.open_url(cfg).split("#grant=", 1)[1]
+        login = client.post("/privacy/api/login", json={"grant": grant}, headers={"Origin": privacy_console.origin(cfg)})
+        headers = {"Origin": privacy_console.origin(cfg), "X-OC-CSRF": login.json()["csrf"]}
+        invalid = copy.deepcopy(household())
+        invalid["members"][0]["names"] = ["SYNTHETIC_PRIVATE_INVALID\nVALUE"]
+        result = client.post("/privacy/api/scope/save", json={"policy": invalid, "revision": "unset"}, headers=headers)
+        assert result.status_code == 400 and "SYNTHETIC_PRIVATE_INVALID" not in result.text
 
 
 def test_llm_boundary_receives_unrelated_information_but_not_household(scoped, monkeypatch):

@@ -68,6 +68,13 @@ struct MenuContentView: View {
         Label("Open Logs", systemImage: "doc.text.magnifyingglass")
       }
 
+      Button {
+        backend.openPrivacyConsole()
+      } label: {
+        Label("Privacy Console…", systemImage: "checkmark.shield")
+      }
+      .disabled(!backend.snapshot.isRunning || backend.isTransitioning)
+
       Divider()
 
       Button("Quit OpenChronicle") {

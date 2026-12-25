@@ -18,7 +18,7 @@ import json
 from functools import wraps
 from typing import Any
 
-from .. import content_privacy
+from .. import content_privacy, privacy_audit
 from ..config import Config
 from ..config import load as load_config
 from ..logger import get
@@ -342,7 +342,8 @@ def build_server(cfg: Config | None = None):
                 result = fn(*args, **kwargs)
                 if not content_privacy.enabled(cfg):
                     return result
-                safe = content_privacy.sanitize_payload(json.loads(result), cfg)
+                with privacy_audit.scope("mcp", fn.__name__):
+                    safe = content_privacy.sanitize_payload(json.loads(result), cfg)
                 if isinstance(safe, dict):
                     safe["content_privacy"] = {"policy": content_privacy.POLICY_VERSION,
                                                "filtered": True, "images_omitted": True}
@@ -645,6 +646,8 @@ def build_server(cfg: Config | None = None):
         """
         return json.dumps(_get_schema(), ensure_ascii=False)
 
+    from ..privacy_console import register
+    register(server, cfg)
     return server
 
 
