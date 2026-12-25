@@ -198,11 +198,16 @@ def search_captures(
     up with `read_recent_capture(at=<timestamp>, app_name=<app>)` for the
     full visible_text + screenshot.
     """
+    from .. import content_privacy
     with fts_store.cursor() as conn:
-        hits = fts_store.search_captures(
-            conn, query=query, since=since, until=until,
-            app_name=app_name, limit=limit,
-        )
+        found = {}
+        for variant in content_privacy.query_variants(query):
+            for hit in fts_store.search_captures(
+                conn, query=variant, since=since, until=until,
+                app_name=app_name, limit=limit,
+            ):
+                found.setdefault(hit.id, hit)
+        hits = list(found.values())[:limit]
     return [
         {
             "timestamp": h.timestamp,

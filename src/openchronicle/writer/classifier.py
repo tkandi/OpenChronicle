@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from .. import content_privacy
 from ..config import Config
 from ..logger import get
 from ..prompts import load as load_prompt
@@ -439,6 +440,18 @@ def _run_tool_loop(
         for i, call in enumerate(tool_calls):
             name = call["name"]
             args = call["arguments"] or {}
+            # Resolve only an existing local file handle. Never restore entity
+            # values in generated bodies or return the vault to the model.
+            if isinstance(args.get("path"), str):
+                resolved = content_privacy.restore_handles(args["path"])
+                try:
+                    exists = files_mod.memory_path(resolved).exists()
+                except ValueError:
+                    exists = False
+                if exists:
+                    args = {**args, "path": resolved}
+            if isinstance(args.get("old_entry_id"), str):
+                args = {**args, "old_entry_id": content_privacy.restore_handles(args["old_entry_id"])}
             # Hard guard: never let the classifier write back to event-*.
             if name in {"append", "create", "supersede", "flag_compact"}:
                 target_path = str(args.get("path") or "")

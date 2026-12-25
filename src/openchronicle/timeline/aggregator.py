@@ -17,7 +17,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
-from .. import paths
+from .. import content_privacy, paths
 from ..capture.ax_models import ax_tree_to_markdown
 from ..config import Config
 from ..logger import get
@@ -219,6 +219,8 @@ def produce_block_for_window(
     # Parse capture JSON once; reused for prompt rendering AND the heuristic
     # fallback so an LLM miss doesn't trigger a second pass over the same files.
     parsed = _load_captures(capture_files)
+    if content_privacy.enabled(cfg):
+        parsed = [(p, content_privacy.sanitize_capture(data, cfg)) for p, data in parsed]
     events_text, apps_used = _format_events(parsed)
     # Use len(parsed) — capture_count must match what the LLM actually sees
     # and what _heuristic_entries can group; len(capture_files) overcounts
@@ -244,6 +246,9 @@ def produce_block_for_window(
         raw = data.get("entries") if isinstance(data, dict) else None
         if isinstance(raw, list):
             entries = [str(e).strip() for e in raw if str(e).strip()]
+    except content_privacy.PrivacyBlocked:
+        # Do not commit a fallback block or advance the cleanup watermark.
+        raise
     except json.JSONDecodeError as exc:
         logger.warning("timeline: malformed JSON from LLM: %s", exc)
     except Exception as exc:  # noqa: BLE001

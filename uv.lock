@@ -1217,6 +1217,7 @@ name = "openchronicle"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "fastapi" },
     { name = "httpx", extra = ["socks"] },
     { name = "litellm" },
@@ -1238,6 +1239,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=44" },
     { name = "fastapi", specifier = ">=0.136.3,<1.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
     { name = "litellm", specifier = ">=1.52" },

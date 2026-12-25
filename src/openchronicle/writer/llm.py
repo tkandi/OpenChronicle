@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from .. import content_privacy
 from ..config import Config, resolve_api_key
 from ..logger import get
 from ..model_failures import record_model_failure
@@ -37,9 +38,9 @@ def call_llm(
 
     Respects OPENCHRONICLE_LLM_MOCK=1 for tests: returns a minimal stub.
     """
+    messages = content_privacy.sanitize_messages(messages, cfg)
     if os.environ.get("OPENCHRONICLE_LLM_MOCK") == "1":
-        return _mock_response(stage, messages, tools, json_mode)
-
+        return content_privacy.sanitize_response(_mock_response(stage, messages, tools, json_mode), cfg)
     model_cfg = cfg.model_for(stage)
     kwargs: dict[str, Any] = {
         "model": model_cfg.model,
@@ -62,7 +63,10 @@ def call_llm(
     try:
         import litellm  # imported lazily to keep CLI startup fast
 
-        return litellm.completion(**kwargs)
+        response = litellm.completion(**kwargs)
+        return content_privacy.sanitize_response(response, cfg)
+    except content_privacy.PrivacyBlocked:
+        raise
     except Exception as exc:  # noqa: BLE001
         # LiteLLM raises only after its provider-level retry policy is
         # exhausted.  Persist a compact event before the stage-specific caller

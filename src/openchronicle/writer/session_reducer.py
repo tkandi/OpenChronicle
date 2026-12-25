@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+from .. import content_privacy
 from ..config import Config
 from ..logger import get
 from ..prompts import load as load_prompt
@@ -199,10 +200,21 @@ def _reduce_window_locked(
         )
 
     event_daily_name = _event_daily_name(session_start)
-    payload = _call_reducer_llm(
-        cfg, blocks, window_start, window_end,
-        event_daily_name=event_daily_name,
-    )
+    try:
+        payload = _call_reducer_llm(
+            cfg, blocks, window_start, window_end,
+            event_daily_name=event_daily_name,
+        )
+    except content_privacy.PrivacyBlocked:
+        if is_final:
+            session_store.mark_privacy_pending(
+                conn, session_id,
+                next_retry_at=datetime.now().astimezone() + timedelta(minutes=5),
+            )
+        return ReduceResult(
+            session_id=session_id, succeeded=False, written=False,
+            start_time=session_start, end_time=session_end, is_final=is_final,
+        )
 
     if payload is None:
         if not is_final:
@@ -251,6 +263,19 @@ def _reduce_window_locked(
     if not sub_tasks:
         sub_tasks = _heuristic_payload(blocks)["sub_tasks"]
     sub_tasks = [_attach_drill_down_breadcrumb(s) for s in sub_tasks]
+
+    try:
+        safe_payload = content_privacy.sanitize_payload({"summary": summary, "sub_tasks": sub_tasks}, cfg)
+        summary, sub_tasks = safe_payload["summary"], safe_payload["sub_tasks"]
+    except content_privacy.PrivacyBlocked:
+        if is_final:
+            session_store.mark_privacy_pending(
+                conn, session_id, next_retry_at=datetime.now().astimezone() + timedelta(minutes=5),
+            )
+        return ReduceResult(
+            session_id=session_id, succeeded=False, written=False,
+            start_time=session_start, end_time=session_end, is_final=is_final,
+        )
 
     entry_id, path_name = _append_event_entry(
         conn,
@@ -510,6 +535,8 @@ def _call_reducer_llm(
         if isinstance(data, dict):
             return data
         return None
+    except content_privacy.PrivacyBlocked:
+        raise
     except json.JSONDecodeError as exc:
         logger.warning("reducer: malformed JSON from LLM: %s", exc)
         return None

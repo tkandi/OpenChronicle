@@ -44,6 +44,8 @@ PRIVACY_PATHS = {f"capture.{field}" for field in PRIVACY_FIELDS}
 # The common App form may only touch these non-secret scalar fields. Advanced
 # users can still edit every setting in the raw TOML editor.
 EDITABLE_PATHS = {
+    "capture.content_privacy_enabled",
+    "capture.content_privacy_timeout_seconds",
     "models.default.model",
     "models.default.base_url",
     "models.default.api_key_env",
@@ -169,8 +171,10 @@ def validate_mapping(raw: dict[str, Any]) -> None:
                 raise ConfigEditorError(f"models.{stage}.max_tokens must be a positive integer")
 
     capture = _require_section(raw, "capture")
-    for key in ("event_driven", "include_screenshot", "screenshot_privacy_fail_closed"):
+    for key in ("event_driven", "include_screenshot", "screenshot_privacy_fail_closed", "content_privacy_enabled"):
         _require_type(capture, key, bool, f"capture.{key}")
+    _require_type(capture, "content_privacy_timeout_seconds", (int, float), "capture.content_privacy_timeout_seconds")
+    _require_range(capture, "content_privacy_timeout_seconds", "capture.content_privacy_timeout_seconds", minimum=1, maximum=300)
     for key in (
         "heartbeat_minutes",
         "interval_minutes",

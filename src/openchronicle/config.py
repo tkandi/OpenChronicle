@@ -50,6 +50,8 @@ class ModelConfig:
 
 @dataclass
 class CaptureConfig:
+    content_privacy_enabled: bool = field(default=False, kw_only=True)
+    content_privacy_timeout_seconds: float = field(default=30.0, kw_only=True)
     privacy_indicator_style: str = "pill"
     privacy_indicator_placement: str = field(default="bottom-left-flush", kw_only=True)
     privacy_reason_display: str = "hybrid"
@@ -333,6 +335,8 @@ buffer_retention_hours = 168           # 7 days; stale absorbed captures past th
 screenshot_retention_hours = 24        # after 24h, strip screenshot payloads but keep AX+text
 buffer_max_mb = 2000                   # hard ceiling; oldest absorbed files evicted first (0 to disable)
 include_screenshot = true
+content_privacy_enabled = false # local model required; omits uninspected screenshots
+content_privacy_timeout_seconds = 30.0
 screenshot_monitor = "primary"          # "primary" (legacy single monitor), "all" (one virtual desktop image), or "separate" (screenshots[] per monitor)
 screenshot_privacy_mode = "skip-monitor" # off, skip-monitor, mask-window, or exclude-window
 screenshot_privacy_fail_closed = true    # if window/display inventory fails, abort the capture tick

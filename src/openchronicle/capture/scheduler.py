@@ -317,7 +317,10 @@ def _build_capture(
         logger.info("capture skipped (denylist: %s)", reason)
         return None
 
-    if cfg.include_screenshot:
+    from .. import content_privacy
+    out = content_privacy.sanitize_capture(out, cfg)
+
+    if cfg.include_screenshot and not cfg.content_privacy_enabled:
         if decision is None:
             if cfg.screenshot_privacy_mode == "off":
                 blocked_regions = []
@@ -410,6 +413,8 @@ def _build_capture(
 
 def _write_capture(out: dict[str, Any]) -> Path:
     """Persist a built capture dict to the buffer, index it for search, and log."""
+    from .. import content_privacy
+    out = content_privacy.sanitize_capture(out, None)
     ts = out["timestamp"]
     path = paths.capture_buffer_dir() / f"{_safe_filename(ts)}.json"
     path.write_text(json.dumps(out, ensure_ascii=False))
@@ -590,7 +595,7 @@ class _CaptureRunner:
                 _write_capture(out)
                 if self._pre_capture_hook is not None and trigger is not None:
                     try:
-                        self._pre_capture_hook(trigger)
+                        self._pre_capture_hook(out.get("trigger") or {})
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("pre_capture_hook failed: %s", exc)
             except Exception as exc:  # noqa: BLE001

@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
+from .. import content_privacy
 from ..logger import get
 from ..store import entries as entries_mod
 from ..store import files as files_mod
@@ -53,9 +54,11 @@ def tool_search_memory(
     top_k: int = 5,
     include_superseded: bool = False,
 ) -> dict[str, Any]:
-    hits = fts.search(
-        conn, query=query, top_k=top_k, include_superseded=include_superseded
-    )
+    found = {}
+    for variant in content_privacy.query_variants(query):
+        for hit in fts.search(conn, query=variant, top_k=top_k, include_superseded=include_superseded):
+            found.setdefault(hit.id, hit)
+    hits = list(found.values())[:top_k]
     return {
         "query": query,
         "results": [

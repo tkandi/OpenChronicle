@@ -15,8 +15,10 @@ depending on `[mcp] transport`. Exposes eight tools:
 from __future__ import annotations
 
 import json
+from functools import wraps
 from typing import Any
 
+from .. import content_privacy
 from ..config import Config
 from ..config import load as load_config
 from ..logger import get
@@ -58,6 +60,7 @@ def _read_memory(
     tags: list[str] | None = None,
     tail_n: int | None = None,
 ) -> dict[str, Any]:
+    path = content_privacy.restore_handles(path)
     p = files_mod.memory_path(path)
     if not p.exists():
         return {"error": f"file not found: {path}"}
@@ -102,15 +105,14 @@ def _search(
     top_k: int = 5,
     include_superseded: bool = False,
 ) -> dict[str, Any]:
-    hits = fts.search(
-        conn,
-        query=query,
-        path_patterns=paths,
-        since=since,
-        until=until,
-        top_k=top_k,
-        include_superseded=include_superseded,
-    )
+    found = {}
+    for variant in content_privacy.query_variants(query):
+        for hit in fts.search(
+            conn, query=variant, path_patterns=paths, since=since, until=until,
+            top_k=top_k, include_superseded=include_superseded,
+        ):
+            found.setdefault(hit.id, hit)
+    hits = list(found.values())[:top_k]
     return {
         "query": query,
         "results": [
@@ -318,12 +320,50 @@ def build_server(cfg: Config | None = None):
     from mcp.server import MCPServer  # lazy import
 
     cfg = cfg or load_config()
+    def restore_lookup(value):
+        if isinstance(value, str):
+            return content_privacy.restore_handles(value)
+        if isinstance(value, list):
+            return [restore_lookup(item) for item in value]
+        return value
+
+    def protected(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            try:
+                if content_privacy.enabled(cfg):
+                    kwargs = {k: restore_lookup(v) for k, v in kwargs.items()}
+                    if "include_screenshot" in kwargs:
+                        kwargs["include_screenshot"] = False
+                result = fn(*args, **kwargs)
+                if not content_privacy.enabled(cfg):
+                    return result
+                safe = content_privacy.sanitize_payload(json.loads(result), cfg)
+                if isinstance(safe, dict):
+                    safe["content_privacy"] = {"policy": content_privacy.POLICY_VERSION,
+                                               "filtered": True, "images_omitted": True}
+                return json.dumps(safe, ensure_ascii=False)
+            except content_privacy.PrivacyBlocked as exc:
+                return json.dumps({"error": str(exc), "retryable": True})
+            except Exception:
+                if content_privacy.enabled(cfg):
+                    return json.dumps({"error": "local memory lookup failed", "retryable": False})
+                raise
+        return wrapped
+
     server = MCPServer(
         "openchronicle",
-        instructions=_SERVER_INSTRUCTIONS,
+        instructions=_SERVER_INSTRUCTIONS + (
+            "\nContent privacy is enabled. Responses contain filtered text and opaque local aliases; "
+            "do not treat an alias as the literal text originally shown. Pass aliases back unchanged "
+            "for local lookup. Screenshots are withheld. A blocked response is not evidence that "
+            "the requested event did not happen. Filtering is not a guarantee that all PII was found."
+            if content_privacy.enabled(cfg) else ""
+        ),
     )
 
     @server.tool()
+    @protected
     def list_memories(include_dormant: bool = False, include_archived: bool = False) -> str:
         """**ALWAYS CALL FIRST** on the first personal-context turn of a conversation.
 
@@ -346,6 +386,7 @@ def build_server(cfg: Config | None = None):
             )
 
     @server.tool()
+    @protected
     def read_memory(
         path: str,
         since: str | None = None,
@@ -368,6 +409,7 @@ def build_server(cfg: Config | None = None):
     default_top_k = cfg.search.default_top_k
 
     @server.tool()
+    @protected
     def search(
         query: str,
         paths: list[str] | None = None,
@@ -406,6 +448,7 @@ def build_server(cfg: Config | None = None):
             )
 
     @server.tool()
+    @protected
     def recent_activity(
         since: str | None = None,
         limit: int = 20,
@@ -435,6 +478,7 @@ def build_server(cfg: Config | None = None):
             )
 
     @server.tool()
+    @protected
     def read_recent_capture(
         at: str | None = None,
         app_name: str | None = None,
@@ -487,6 +531,7 @@ def build_server(cfg: Config | None = None):
         return json.dumps(result, ensure_ascii=False)
 
     @server.tool()
+    @protected
     def search_captures(
         query: str,
         since: str | None = None,
@@ -529,6 +574,7 @@ def build_server(cfg: Config | None = None):
         return json.dumps({"query": query, "results": results}, ensure_ascii=False)
 
     @server.tool()
+    @protected
     def current_context(
         app_filter: str | None = None,
         headline_limit: int = 5,
@@ -584,6 +630,7 @@ def build_server(cfg: Config | None = None):
         return json.dumps(result, ensure_ascii=False)
 
     @server.tool()
+    @protected
     def get_schema() -> str:
         """Return the memory organization spec (file naming, what each prefix means).
 

@@ -215,12 +215,16 @@ def _status_payload(
     quiet_model_output: bool = False,
 ) -> dict:
     """Collect the status table's data in a stable machine-readable shape."""
+    from . import content_privacy
     pid = _read_pid()
     paused = paths.paused_flag().exists()
     capture_buffer = _capture_buffer_status()
     last_ts = capture_buffer["timestamp"]
     last_app = capture_buffer["app"]
     health_label, health_style = _health_status(pid, last_ts)
+    privacy_state = content_privacy.status(cfg)
+    if privacy_state["enabled"] and privacy_state["state"] != "ready":
+        health_label, health_style = "content privacy blocked (inspection pending)", "yellow"
 
     sessions = {"total": 0, "reduced": 0, "ended": 0, "failed": 0}
     memory = {"active_files": 0, "dormant_files": 0, "entries": 0}
@@ -319,6 +323,7 @@ def _status_payload(
         "memory": memory,
         "timeline": timeline,
         "models": models,
+        "content_privacy": privacy_state,
     }
 
 
@@ -1048,7 +1053,8 @@ def timeline_list(
     limit: int = typer.Option(12, "--limit", "-n", help="How many recent blocks to show."),
 ) -> None:
     """Show the most recent timeline blocks (oldest → newest)."""
-    _init()
+    cfg = _init()
+    from . import content_privacy
     from .timeline import store as tls
 
     with fts.cursor() as conn:
@@ -1057,13 +1063,14 @@ def timeline_list(
         console.print("[yellow]No timeline blocks yet.[/yellow]")
         return
     for b in blocks:
-        apps = ", ".join(b.apps_used) or "—"
+        safe = content_privacy.sanitize_payload({"apps_used": b.apps_used, "entries": b.entries}, cfg)
+        apps = ", ".join(safe["apps_used"]) or "—"
         console.print(
             f"[bold]{b.start_time.strftime('%Y-%m-%d %H:%M')}"
             f"–{b.end_time.strftime('%H:%M')}[/bold] "
             f"({b.capture_count} captures, apps: {apps})"
         )
-        for e in b.entries:
+        for e in safe["entries"]:
             console.print(f"  - {e}")
 
 
@@ -1078,12 +1085,13 @@ def writer_run() -> None:
     from .writer import agent
 
     result = agent.run(cfg)
+    from . import content_privacy
     console.print(
         f"[bold]reduced={result.reduced} "
         f"classified={result.classified} "
         f"written={len(result.written_ids)}[/bold]"
     )
-    for s in result.summaries:
+    for s in content_privacy.sanitize_payload(result.summaries, cfg):
         console.print(f"  - {s}")
 
 
