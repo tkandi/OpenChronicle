@@ -21,3 +21,9 @@ A dependency is declared as X-OC-After-Job with the previously returned local jo
 ## Stop conditions
 
 Stop on mismatched identity, digest, file count, SQLite integrity, scope, generation, cursor or target path, on an unknown process or when storage is insufficient. Keep both generations. A code rollback leaves all post-switch data preserved. Validate the old reader on a copy and keep new ledger tables, archived originals and the relay hold. Never run old cleanup against current data. Deployment, unholding, external probes, history edits and production replay require separate decisions.
+
+## Separate generations
+
+A permanently unproved, drained interval may stay fully pinned. On the sealed disabled copy use `fork-generation --manifest "$DIGEST" --destination "$EMPTY_SIBLING"` to make a separate, empty, review-only root. Keep the older root, vault, consumer ledger and archive immutable. The new boundary is the last proven scan cursor recorded in the parent manifest. No legacy captures, queue or inference are copied into new work. This is an offline split, never an instruction to redirect a running collector.
+
+Validate completely independent data and a separate scan interval starting at that boundary. Before every reviewed batch the child must prove its own non-overlapping timeline, identities, pending state and completed work. A changed predecessor, a late enqueue, an old timestamp or an unproved window prevents the review. Automatic cleanup stays inhibited. Restore the child archive into a new sibling for rollback. Preserve the association with the frozen parent, consult both generations for history and keep separate downstream cursors. Never infer inactivity from gaps.

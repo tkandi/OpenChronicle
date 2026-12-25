@@ -235,3 +235,56 @@ def test_review_strips_then_evicts_only_archived_content(ac_root, monkeypatch):
     assert archive.review_batch(ac_root, digest)["evicted"] == 3
     assert not any(archive.review_batch(ac_root, digest).values())
     assert archive.restore_fresh(ac_root, digest, ac_root.parent / "restored") == 6
+
+
+@pytest.mark.parametrize("change", ["none", "late", "parent", "early", "unfinished", "gap"])
+def test_frozen_predecessor_and_independent_generation(ac_root, monkeypatch, change):
+    from openchronicle import recovery
+    from openchronicle.capture.catalog import backfill
+
+    older_files = cold(ac_root, 2, age=360)
+    (ac_root / "config.toml").write_text("[capture]\ncontent_privacy_enabled=false\n")
+    start = NOW - timedelta(days=12)
+    with fts.cursor() as c:
+        c.execute("UPDATE timeline_progress SET scan_end=?", (start.isoformat(),))
+    with privacy_pending._db() as c, c:
+        c.execute("INSERT INTO state VALUES('recovery_floor',?)", ((start - timedelta(days=10)).timestamp(),))
+        c.execute("INSERT INTO state VALUES('expired',2)")
+    old_digest = seal(ac_root)
+    obs = archive.coverage(ac_root, old_digest)
+    assert not obs["eligible"] and {"uncovered_time", "pending_or_loss"} <= set(obs["reasons"])
+    frozen = [p.read_bytes() for p in older_files]
+    child = ac_root.parent / "child"
+    recovery.execute(ac_root, "fork-generation", manifest=old_digest, destination=child)
+    with monkeypatch.context() as m:
+        m.setenv("OPENCHRONICLE_ROOT", str(child))
+        files = cold(child, 6, age=350 if change == "early" else 240)
+        (child / "config.toml").write_text("[capture]\ncontent_privacy_enabled=false\n")
+        with fts.cursor() as c:
+            for p in files:
+                backfill(c, p)
+            c.execute("INSERT INTO timeline_blocks VALUES('block',?,?,'UTC','[\"ok\"]','[]',6,?)",
+                      ((start + timedelta(seconds=int(change == "gap"))).isoformat(), NOW.isoformat(), NOW.isoformat()))
+        digest = seal(child)
+        assert not any(clean().values())
+        if change == "late":
+            with privacy_pending._db() as c, c:
+                c.execute("INSERT INTO state VALUES('generation',1)")
+        if change == "parent":
+            with sqlite3.connect(ac_root / archive.PENDING) as c:
+                c.execute("UPDATE state SET value=3 WHERE key='expired'")
+        if change == "unfinished":
+            with fts.cursor() as c:
+                c.execute("INSERT INTO classifier_pending_writes VALUES('s','b','operation')")
+        if change == "none":
+            m.setattr(retention, "MAX_ITEMS", 4)
+            assert archive.review_batch(child, digest)["deleted"] == 4
+            assert archive.review_batch(child, digest)["deleted"] == 2
+            assert retention.status()["blocked"]
+            assert archive.restore_fresh(child, digest, child.parent / "rollback") == 6
+        else:
+            with pytest.raises(ValueError):
+                archive.review_batch(child, digest)
+            assert all(p.is_file() for p in files)
+    assert privacy_pending.stats()["recovery_floor"] is not None
+    assert [p.read_bytes() for p in older_files] == frozen

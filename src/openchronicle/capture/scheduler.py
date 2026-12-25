@@ -810,6 +810,9 @@ def cleanup_buffer(
 
     counts = {"deleted": 0, "stripped": 0, "evicted": 0}
     with processing_lock("capture retention"):
+        from .generation import MARK
+        if os.path.lexists(paths.root() / MARK):
+            return counts
         if buf.is_symlink() or not buf.is_dir() or retention_hours <= 0:
             return counts
         now = time.time()

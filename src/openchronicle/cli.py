@@ -1332,7 +1332,9 @@ def _clean_captures() -> int:
         catalog.recover(conn)
         files = list(paths.capture_buffer_dir().glob("*.json"))
         queue = privacy_pending.stats()
-        if (retention.status().get("blocked") or queue.get("unavailable") or queue.get("count")
+        from .capture.generation import MARK
+        if ((paths.root() / MARK).exists() or retention.status().get("blocked")
+                or queue.get("unavailable") or queue.get("count")
                 or queue.get("recovery_floor") is not None or len(files) > retention.MAX_ITEMS
                 or sum(p.stat().st_size for p in files) > retention.MAX_BYTES):
             raise ValueError("Protected capture history requires offline review")

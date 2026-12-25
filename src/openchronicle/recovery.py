@@ -31,6 +31,9 @@ def execute(root, action, *, timezone=None, manifest=None, destination=None, pol
     if action == "coverage":
         report = archive.coverage(root, manifest)
         return {k: v for k, v in report.items() if k != "intervals"}
+    if action == "fork-generation" and destination:
+        from .capture.generation import fork
+        return fork(root, manifest, destination)
     if action == "resolve-floor":
         archive.resolve_floor(root, manifest)
         return {"review_required": True}
@@ -46,7 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("action", choices=("migrate", "seal", "coverage", "resolve-floor",
-                                            "review-batch", "restore"))
+                                            "review-batch", "fork-generation", "restore"))
     parser.add_argument("--timezone")
     parser.add_argument("--manifest")
     parser.add_argument("--destination", type=Path)

@@ -86,7 +86,9 @@ def seal(root, *, hours, image_hours, max_mb):
     databases = {name: _copy(root / name, archive / name.split("/")[-1]) for name in (PENDING, CATALOG)}
     if state != _state(root):
         raise ValueError("archive state changed")
-    data = dict(version=2, databases=databases, state=state, at=now, hours=hours, image_hours=image_hours,
+    from .generation import boundary
+    data = dict(version=2, databases=databases, predecessor=boundary(root), state=state, at=now,
+                hours=hours, image_hours=image_hours,
                 max_mb=max_mb, items=items)
     raw = json.dumps(data, sort_keys=True, allow_nan=False).encode()
     catalog._sync(folder)
@@ -126,6 +128,8 @@ def review_batch(root, expected):
 
     with processing_lock("capture retention"):
         doc = verified(root, expected)
+        from .generation import check
+        check(root, expected, doc)
         queue = privacy_pending.stats()
         if (not retention.valid_queue(queue) or queue["count"] or queue["recovery_floor"] is not None
                 or any(doc["state"][key] != queue[key] for key in doc["state"] if key not in ("scan", "recovery_floor"))):
@@ -145,6 +149,9 @@ def review_batch(root, expected):
             prior.update({action.path.name: action.kind for action in actions})
             retention.atomic(ledger, json.dumps(prior, sort_keys=True).encode())
         counts = dict(deleted=0, stripped=0, evicted=0)
+        if doc.get("predecessor"):
+            check(root, expected, doc)
+            retention.block("separate_generation")
         _apply_retention(actions, queue, counts)
         return counts
 
@@ -209,7 +216,7 @@ def _disabled(root):
         raise ValueError("offline review requires explicit disabled inspection")
 
 
-def coverage(root, expected):
+def coverage(root, expected, *, generation_start=None):
     """Conservative evidence for a disabled, empty queue with a stranded floor.
 
     Do not infer idle time from absent captures. Every instant up to the sealed
@@ -221,6 +228,10 @@ def coverage(root, expected):
     _disabled(root)
     state = doc["state"]
     start, end = state["recovery_floor"], state["scan"]
+    if generation_start is not None:
+        if start is not None or not doc.get("predecessor") or doc["predecessor"]["start"] != generation_start:
+            raise ValueError("invalid generation coverage")
+        start = generation_start
     if start is None or start >= end:
         raise ValueError("no stranded recovery interval")
     reasons = set()
@@ -228,7 +239,8 @@ def coverage(root, expected):
         reasons.add("pending_or_loss")
     folder = root / ".review-archive"
     for name in (PENDING, CATALOG):
-        if (_digest(root / name) != doc["databases"][name] or
+        active = name != CATALOG or generation_start is None
+        if (active and _digest(root / name) != doc["databases"][name] or
                 _digest(folder / (name.split("/")[-1])) != doc["databases"][name]):
             raise ValueError("database version changed")
     with closing(sqlite3.connect((root / PENDING).as_uri() + "?mode=ro&immutable=1", uri=True)) as vault:
@@ -240,7 +252,8 @@ def coverage(root, expected):
     gaps = []
     cursor = start
     blocks = 0
-    with closing(sqlite3.connect((root / CATALOG).as_uri() + "?mode=ro&immutable=1", uri=True)) as index:
+    source = root if generation_start is None else folder
+    with closing(sqlite3.connect((source / CATALOG).as_uri() + "?mode=ro&immutable=1", uri=True)) as index:
         if (index.execute("SELECT 1 FROM classifier_pending_writes LIMIT 1").fetchone()
                 or index.execute("""SELECT 1 FROM sessions WHERE unixepoch(start_time)<?
                  AND (end_time IS NULL OR unixepoch(end_time)>=?) AND (status!='reduced'
@@ -339,6 +352,9 @@ def restore_fresh(root, expected, destination):
         if target.parent != dest or _copy(folder / "files" / name, target) != digest:
             raise ValueError("capture restore mismatch")
         os.utime(target, ns=(mtime, mtime))
+    if doc.get("predecessor"):
+        from .generation import MARK
+        retention.atomic(destination / MARK, json.dumps(doc["predecessor"]).encode())
     retention.atomic(destination / ".offline-copy", b"isolated-v1\n")
     retention.atomic(destination / ".retention-guard.json", b'{"blocked":true,"reason":"restored"}')
     return len(doc["items"])
