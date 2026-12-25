@@ -182,6 +182,7 @@ def tool_supersede(
     reason: str,
     tags: list[str] | None,
     state: CommitState,
+    check_duplicate: bool = False,
 ) -> dict[str, Any]:
     try:
         new_id = entries_mod.supersede_entry(
@@ -191,7 +192,10 @@ def tool_supersede(
             new_content=new_content,
             reason=reason,
             tags=tags,
+            check_duplicate=check_duplicate,
         )
+    except entries_mod.EntryAlreadyExists as exc:
+        return {"ok": True, "new_id": exc.entry_id, "already_present": True}
     except (FileNotFoundError, ValueError) as exc:
         return {"error": str(exc)}
     state.written_ids.append(new_id)
@@ -419,6 +423,8 @@ def dispatch(
             soft_limit_tokens=soft_limit_tokens,
         )
     if name == "supersede":
+        if require_initial_entry and (not isinstance(args.get("new_content"), str) or not args["new_content"].strip()):
+            return write_error(WriteError.MISSING_CONTENT)
         return tool_supersede(
             conn,
             path=args["path"],
@@ -427,6 +433,7 @@ def dispatch(
             reason=args["reason"],
             tags=list(args.get("tags") or []) or None,
             state=state,
+            check_duplicate=require_initial_entry,
         )
     if name == "flag_compact":
         return tool_flag_compact(

@@ -19,6 +19,7 @@ import re
 import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from itertools import combinations
 from typing import Any
 
 from .. import content_privacy, privacy_scope
@@ -40,8 +41,7 @@ logger = get("openchronicle.writer")
 # (`search_memory` / `read_memory`) and should pull more on its own if a
 # specific fact seems to need older grounding.
 _PRIOR_DAY_ENTRIES = 8
-_LOGGED_WRITES = {"append", "create"}
-_ENTRY_WRITES = _LOGGED_WRITES | {"supersede"}
+_ENTRY_WRITES = {"append", "create", "supersede"}
 
 
 @dataclass
@@ -101,6 +101,8 @@ def classify_window(
             end=end,
         )
         if not focus_entries:
+            if _pending(conn, session_id):
+                return ClassifyResult(session_id)
             return ClassifyResult(
                 session_id=session_id,
                 skipped_reason="no session entries in window",
@@ -197,6 +199,8 @@ def _classify_untimed(
             fallback_entry_id=just_written_entry_id,
         )
         if not focus_entries:
+            if _pending(conn, session_id):
+                return ClassifyResult(session_id)
             return ClassifyResult(
                 session_id=session_id,
                 skipped_reason=f"no entries found in {event_daily_path}",
@@ -436,7 +440,7 @@ def _run_llama_batches(
         if conn.execute("SELECT 1 FROM classifier_batches WHERE digest=?", (digest,)).fetchone():
             return ClassifyResult(session_id, committed=True)
         result = _run_tool_loop(cfg, conn, session_id=session_id, event_daily_path=event_daily_path, context=context)
-        if result.committed:
+        if result.committed and not _pending(conn, session_id):
             conn.execute("INSERT OR IGNORE INTO classifier_batches VALUES (?)", (digest,))
         return result
 
@@ -450,9 +454,96 @@ def _run_llama_batches(
             return result
         if batch_result.summary:
             summaries.append(batch_result.summary)
-    result.committed = True
+    # Re-splitting or a changed time window may change batch identities.
+    # No aggregate success while an older write for this session is missing.
+    result.committed = not _pending(conn, session_id)
     result.summary = "\n".join(summaries)
     return result
+
+
+def _pending(conn: sqlite3.Connection, session_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM classifier_pending_writes WHERE session_id=? LIMIT 1", (session_id,),
+    ).fetchone() is not None
+
+
+def _write_keys(name: str, args: dict[str, Any]) -> list[str]:
+    """Most specific intent first, then possible earlier incomplete calls.
+
+    An append and a create with the same path and body achieve the same
+    write. For incomplete calls require the same tool and every known field.
+    A replacement also needs to match the original entry.
+    """
+    def text(key: str) -> str:
+        value = args.get(key)
+        return value if isinstance(value, str) else ""
+
+    path = text("path")
+    try:
+        files_mod.validate_prefix(path)
+        path = files_mod.memory_path(path).name
+    except ValueError:
+        path = ""
+    replacement = name == "supersede"
+    fields = {"path": path, "body": text("new_content" if replacement else "content").strip()}
+    if replacement:
+        fields["old"] = text("old_entry_id")
+    known = [(k, v) for k, v in fields.items() if v]
+    keys = []
+    for count in range(len(known), -1, -1):
+        for subset in combinations(known, count):
+            kind = "entry" if not replacement and count == 2 else name
+            encoded = json.dumps([kind, subset])
+            keys.append(hashlib.sha256(encoded.encode()).hexdigest())
+    return keys
+
+
+class _PendingWrites:
+    """Persist only fingerprints of unresolved calls, never their arguments."""
+
+    def __init__(self, conn: sqlite3.Connection, session_id: str, context: str):
+        self.conn = conn
+        self.sid = session_id
+        self.batch = hashlib.sha256(context.encode()).hexdigest()
+        self.operations = dict(conn.execute(
+            "SELECT operation, batch FROM classifier_pending_writes WHERE session_id=?", (session_id,),
+        ))
+
+    def blocks_commit(self, batched: bool) -> bool:
+        # Other split batches must still run to reach the one needing repair.
+        # The caller independently gates the whole session and its receipts.
+        return self.batch in self.operations.values() if batched else bool(self.operations)
+
+    def begin(
+        self, name: str, args: dict[str, Any], original: dict[str, Any] | None = None,
+    ) -> tuple[str, str]:
+        candidates = _write_keys(name, args)
+        if original is not None and args != original:
+            # A previous attempt may have failed before resolving its local
+            # handles. Prefer an exact match in either representation.
+            raw = _write_keys(name, original)
+            candidates = [candidates[0], raw[0], *candidates[1:], *raw[1:]]
+        key = candidates[0]
+        # Choose at most one previous failure, BEFORE adding this attempt.
+        # A fully specified failure takes precedence over a partial one.
+        repair = next((k for k in candidates if k in self.operations), key)
+        # Autocommit before dispatch. An interruption after writing the file
+        # must still require confirmation from the store on the next retry.
+        self.conn.execute(
+            "INSERT INTO classifier_pending_writes(session_id,batch,operation) VALUES(?,?,?) "
+            "ON CONFLICT(session_id,operation) DO UPDATE SET batch=excluded.batch",
+            (self.sid, self.batch, key),
+        )
+        self.operations[key] = self.batch
+        return key, repair
+
+    def confirm(self, keys: tuple[str, str]) -> None:
+        self.conn.execute(
+            "DELETE FROM classifier_pending_writes WHERE session_id=? AND operation IN (?,?)",
+            (self.sid, *keys),
+        )
+        for key in keys:
+            self.operations.pop(key, None)
 
 
 def _run_tool_loop(
@@ -504,7 +595,12 @@ def _run_tool_loop_inner(
     using_llama = model.llama_cpp
     budget = None if using_llama else classifier_budget.load(cfg.classifier)
     bounded = budget is not None or using_llama
-    write_failed = False
+    pending = _PendingWrites(conn, session_id, context)
+    if pending.operations:
+        messages[-1]["content"] += (
+            "\nAn earlier write failed. Retry the outstanding writes for this evidence "
+            "before committing. Identical active entries are safely deduplicated."
+        )
     log_session = session_id if re.fullmatch(r"sess_[a-f0-9]{12}", session_id) else "unrecognized"
 
     for iteration in range(max_iter):
@@ -519,7 +615,7 @@ def _run_tool_loop_inner(
                 call_options["reserve_tokens"] = min(14_336, 2_048 + max(0, max_iter - 1) * (model.max_tokens or 0))
         if bounded and max_iter >= 3 and remaining <= 3:
             if remaining == 1:
-                if write_failed:
+                if pending.blocks_commit(using_llama):
                     logger.info("classifier %s: final commit deferred after a failed write", session_id)
                     break
                 allowed_tools = {"commit"}
@@ -553,7 +649,6 @@ def _run_tool_loop_inner(
             else:
                 schemas = [s for s in schemas if s["function"]["name"] in allowed_tools]
                 call_messages = [{**messages[0], "content": system + "\n\n" + note}, *messages[1:]]
-        write_failed = False
         try:
             try:
                 resp = llm_mod.call_llm(cfg, "classifier", messages=call_messages, tools=schemas, **call_options)
@@ -612,6 +707,7 @@ def _run_tool_loop_inner(
         for i, call in enumerate(tool_calls):
             name = call["name"]
             args = call["arguments"] if isinstance(call["arguments"], dict) else {}
+            original = args
             try:
                 # Resolve only an existing local file handle. Never restore entity
                 # values in generated bodies or return the vault to the model.
@@ -626,19 +722,24 @@ def _run_tool_loop_inner(
                 if isinstance(args.get("old_entry_id"), str):
                     args = {**args, "old_entry_id": content_privacy.restore_handles(args["old_entry_id"])}
             except Exception as exc:
-                if name in _LOGGED_WRITES:
+                if name in _ENTRY_WRITES and not str(original.get("path") or "").startswith("event-"):
+                    pending.begin(name, original)
                     _log_write_error(log_session, iteration + 1, name, tools_mod.write_exception(exc))
                 raise
 
-            if (name in _ENTRY_WRITES or name == "flag_compact") and str(args.get("path") or "").startswith("event-"):
+            forbidden = str(args.get("path") or "").startswith("event-")
+            keys = None
+            if name in _ENTRY_WRITES and not forbidden:
+                keys = pending.begin(name, args, original)
+            if (name in _ENTRY_WRITES or name == "flag_compact") and forbidden:
                 result = tools_mod.write_error(tools_mod.WriteError.FORBIDDEN_EVENT_FILE)
             elif name not in tools_mod.TOOL_NAMES:
                 result = {"error": f"unknown tool: {name}"}
             elif name not in allowed_tools:
                 result = tools_mod.write_error(tools_mod.WriteError.UNAVAILABLE_IN_ROUND)
-            elif name in _LOGGED_WRITES and not args:
+            elif name in _ENTRY_WRITES and not args:
                 result = tools_mod.write_error(tools_mod.WriteError.INVALID_ARGUMENTS)
-            elif name == "commit" and write_failed:
+            elif name == "commit" and pending.blocks_commit(using_llama):
                 result = {"error": "fix the failed write before committing"}
             else:
                 try:
@@ -651,7 +752,7 @@ def _run_tool_loop_inner(
                         require_initial_entry=True,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    if name in _LOGGED_WRITES:
+                    if name in _ENTRY_WRITES:
                         result = tools_mod.write_exception(exc)
                     else:
                         result = {"error": f"tool crashed: {exc}"}
@@ -662,14 +763,17 @@ def _run_tool_loop_inner(
                     elif budget is not None:
                         result = budget.bound_result(result, len(tool_calls))
             if name in _ENTRY_WRITES and "error" in result:
-                if name in _LOGGED_WRITES:
-                    _log_write_error(log_session, iteration + 1, name, result)
-                if result.get("error_code") != tools_mod.WriteError.FORBIDDEN_EVENT_FILE:
-                    write_failed = True
+                _log_write_error(log_session, iteration + 1, name, result)
+            if keys is not None:
+                entry_id = result.get("new_id" if name == "supersede" else "id")
+                if result.get("ok") and "error" not in result and entry_id:
+                    pending.confirm(keys)
+                else:
+                    # A commit earlier in this response cannot cover a later failure.
+                    state.committed = False
+                    state.summary = ""
             messages.append(_tool_response(assistant_msg, i, name, result))
 
-        if write_failed:
-            state.committed = False
         if state.committed:
             logger.info(
                 "classifier %s: commit executed round=%d entries=%d",

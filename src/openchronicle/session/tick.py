@@ -287,14 +287,14 @@ async def run_classifier_tick(cfg: Config, manager: SessionManager) -> None:
                     "classifier tick %s: skipped (%s)",
                     session_id, result.skipped_reason,
                 )
+            elif result.committed:
+                logger.info("classifier tick %s: committed with no writes", session_id)
             else:
-                logger.info(
-                    "classifier tick %s: committed with no writes", session_id,
-                )
+                logger.info("classifier tick %s: incomplete, retaining window", session_id)
 
             if result.committed or (result.skipped_reason and not cfg.model_for("classifier").llama_cpp):
                 with fts.cursor() as conn:
-                    session_store.set_classified_end(conn, session_id, now)
+                    session_store.set_classified_end(conn, session_id, now, active_only=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

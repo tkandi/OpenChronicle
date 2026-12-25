@@ -66,6 +66,12 @@ CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status);
 CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start_time);
 CREATE INDEX IF NOT EXISTS idx_sessions_retry ON sessions(next_retry_at)
     WHERE status = 'failed';
+CREATE TABLE IF NOT EXISTS classifier_pending_writes (
+    session_id TEXT NOT NULL,
+    batch TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    PRIMARY KEY(session_id, operation)
+);
 """
 
 
@@ -207,16 +213,19 @@ def set_flush_end(
 
 
 def set_classified_end(
-    conn: sqlite3.Connection, session_id: str, classified_end: datetime,
+    conn: sqlite3.Connection, session_id: str, classified_end: datetime, *, active_only: bool = False,
 ) -> None:
     conn.execute(
         "UPDATE sessions SET classified_end=?, updated_at=?, "
         "next_retry_at=CASE WHEN last_error='classification pending' THEN NULL ELSE next_retry_at END, "
-        "last_error=CASE WHEN last_error='classification pending' THEN '' ELSE last_error END WHERE id=?",
+        "last_error=CASE WHEN last_error='classification pending' THEN '' ELSE last_error END "
+        "WHERE id=? AND (NOT ? OR status='active') AND NOT EXISTS ("
+        "SELECT 1 FROM classifier_pending_writes WHERE session_id=sessions.id)",
         (
             classified_end.isoformat(),
             datetime.now().astimezone().isoformat(),
             session_id,
+            active_only,
         ),
     )
 

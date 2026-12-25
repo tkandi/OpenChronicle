@@ -373,26 +373,53 @@ def test_classifier_logs_partial_write_and_retries_append_once(ac_root, monkeypa
     assert [(e.id, e.body) for e in md.entries] == [(entry_id, fact)]
 
     retry_rounds = []
+    seen = []
 
     def retry_completion(**kwargs):
         messages = kwargs["messages"]
         retry_rounds.append(len(messages))
         if len(retry_rounds) == 1:
             return _response([append])
-        assert json.loads(messages[-1]["content"])["already_present"] is True
-        assert json.loads(messages[-1]["content"])["id"] == entry_id
-        return _response([_tool_call("commit", {"summary": ""}, "commit")])
+        if len(retry_rounds) == 2:
+            seen.append(json.loads(messages[-1]["content"]))
+            return _response([_tool_call("commit", {"summary": ""}, "commit")])
+        return _response([])
 
     monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=retry_completion))
+    assert session_tick.retry_once(cfg) == 1
+    assert len(seen) == 1 and seen[0]["already_present"] is True and seen[0]["id"] == entry_id
+    with fts.cursor() as conn:
+        pending = session_store.get_by_id(conn, sid)
+        assert pending.classified_end is None and pending.last_error == session_store.CLASSIFICATION_PENDING
+        assert [tuple(r) for r in conn.execute("SELECT id, content FROM entries WHERE path=?", (target,))] == [(entry_id, fact)]
+        session_store.mark_classification_pending(conn, sid, next_retry_at=now - timedelta(seconds=1))
+
+    # Reconfirming the already-written append cannot discharge the rejected
+    # create with a different body. Append that missing fact, then simulate
+    # interruption before commit and retry both writes without duplicating.
+    repair = _tool_call("append", {"path": target, "content": create_body, "tags": ["fixture"]}, "repair")
+    interrupted = iter([_response([repair]), _response([])])
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kw: next(interrupted)))
+    assert session_tick.retry_once(cfg) == 1
+    with fts.cursor() as conn:
+        pending = session_store.get_by_id(conn, sid)
+        assert pending.classified_end is None and pending.last_error == session_store.CLASSIFICATION_PENDING
+        repaired_id = conn.execute("SELECT id FROM entries WHERE path=? AND content=?", (target, create_body)).fetchone()[0]
+        session_store.mark_classification_pending(conn, sid, next_retry_at=now - timedelta(seconds=1))
+
+    final = iter([_response([append, repair]), _response([_tool_call("commit", {"summary": ""})])])
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kw: next(final)))
     assert session_tick.retry_once(cfg) == 1
     with fts.cursor() as conn:
         finished = session_store.get_by_id(conn, sid)
         assert finished.classified_end == end and not finished.last_error and finished.next_retry_at is None
-        assert [tuple(r) for r in conn.execute("SELECT id, content FROM entries WHERE path=?", (target,))] == [(entry_id, fact)]
-        assert conn.execute("SELECT entry_count FROM files WHERE path=?", (target,)).fetchone()[0] == 1
+        expected = [(entry_id, fact), (repaired_id, create_body)]
+        indexed = conn.execute("SELECT id, content FROM entries WHERE path=? ORDER BY rowid", (target,))
+        assert [tuple(r) for r in indexed] == expected
+        assert conn.execute("SELECT entry_count FROM files WHERE path=?", (target,)).fetchone()[0] == 2
     md = files_mod.read_file(paths.memory_dir() / target)
-    assert [(e.id, e.body) for e in md.entries] == [(entry_id, fact)]
-    assert md.entry_count == 1
+    assert [(e.id, e.body) for e in md.entries] == expected
+    assert md.entry_count == 2
 
     failures = [r for r in caplog.records if "write failed round=" in r.getMessage()]
     assert [r.getMessage() for r in failures] == [

@@ -80,8 +80,8 @@ def create_file(
 
 
 @contextlib.contextmanager
-def _new_file_index(conn: sqlite3.Connection, path: Path):
-    """Keep a new file and its first index entry together on write failure."""
+def _indexed_write(conn: sqlite3.Connection, path: Path, previous: str | None = None):
+    """Roll back both halves of a failed classifier write under the file lock."""
     conn.execute("SAVEPOINT create_memory_entry")
     try:
         yield
@@ -91,7 +91,10 @@ def _new_file_index(conn: sqlite3.Connection, path: Path):
             conn.execute("ROLLBACK TO create_memory_entry")
             conn.execute("RELEASE create_memory_entry")
         finally:
-            path.unlink(missing_ok=True)
+            if previous is None:
+                path.unlink(missing_ok=True)
+            elif path.read_text() != previous:
+                files_mod.atomic_write_text(path, previous)
         raise
 
 
@@ -136,19 +139,22 @@ def append_entry(
         if path.exists():
             if create_description is not None and not check_duplicate:
                 raise FileExistsError(f"{path.name} already exists")
-            post = frontmatter.load(path)
+            previous = path.read_text() if check_duplicate else None
+            post = frontmatter.loads(previous) if previous is not None else frontmatter.load(path)
             if check_duplicate:
                 _check_duplicate(conn, path, post.content, body)
             if create_description is not None:
                 raise FileExistsError(f"{path.name} already exists")
-            index_transaction = contextlib.nullcontext()
+            index_transaction = (
+                _indexed_write(conn, path, previous) if check_duplicate else contextlib.nullcontext()
+            )
         else:
             if create_description is None:
                 raise FileNotFoundError(f"{path.name} does not exist; call create_file first")
             post = frontmatter.Post(
                 content="", **files_mod.default_frontmatter(description=create_description, tags=tags),
             )
-            index_transaction = _new_file_index(conn, path)
+            index_transaction = _indexed_write(conn, path)
         current = post.content.rstrip()
         new_block = f"\n\n{heading}\n{body}\n" if current else f"{heading}\n{body}\n"
         post.content = current + new_block
@@ -202,6 +208,7 @@ def supersede_entry(
     new_content: str,
     reason: str,
     tags: list[str] | None = None,
+    check_duplicate: bool = False,
 ) -> str:
     """Mark old entry superseded and append the new one. Returns new entry id."""
     path = files_mod.memory_path(name)
@@ -218,6 +225,22 @@ def supersede_entry(
         if target is None:
             raise ValueError(f"entry {old_entry_id} not found in {path.name}")
 
+        if check_duplicate and target.superseded_by:
+            # Replaying a partially completed classification must not fork a
+            # replacement chain. Verify both the link and the indexed body.
+            replacement = next((e for e in parsed.entries if e.id == target.superseded_by), None)
+            body = new_content.strip()
+            if (replacement is None or replacement.superseded_by
+                    or not replacement.body.startswith(f"{body}\n<!-- supersedes: {old_entry_id};")):
+                raise ValueError("entry already superseded by a different replacement")
+            if not conn.execute(
+                "SELECT 1 FROM entries WHERE path=? AND id=? AND content=? AND superseded=0 "
+                "AND EXISTS (SELECT 1 FROM entries WHERE path=? AND id=? AND superseded=1)",
+                (path.name, replacement.id, body, path.name, old_entry_id),
+            ).fetchone():
+                raise sqlite3.IntegrityError("replacement missing from the index")
+            raise EntryAlreadyExists(replacement.id)
+
         # Build replacement heading and body in the file
         ts = _now_iso_minute()
         new_id = make_id(ts)
@@ -227,7 +250,7 @@ def supersede_entry(
         )
 
         # Modify file text directly to preserve formatting
-        text = path.read_text()
+        previous = text = path.read_text()
         # 1) append #superseded-by to old heading (only if not already present)
         old_heading = target.heading_line
         if f"superseded-by:{new_id}" not in old_heading:
@@ -251,35 +274,37 @@ def supersede_entry(
         post = frontmatter.loads(text)
         post.metadata["entry_count"] = int(post.metadata.get("entry_count", 0)) + 1
         post.metadata["updated"] = files_mod.today()
-        files_mod.atomic_write_text(path, frontmatter.dumps(post) + "\n")
+        transaction = _indexed_write(conn, path, previous) if check_duplicate else contextlib.nullcontext()
+        with transaction:
+            files_mod.atomic_write_text(path, frontmatter.dumps(post) + "\n")
 
-        # FTS
-        fts.mark_superseded(conn, old_entry_id)
-        prefix = _ensure_prefix(name)
-        fts.insert_entry(
-            conn,
-            id=new_id,
-            path=path.name,
-            prefix=prefix,
-            timestamp=ts,
-            tags=" ".join(tags or target.tags),
-            content=body,
-            superseded=0,
-        )
-        fts.upsert_file(
-            conn,
-            fts.FileRow(
+            # FTS
+            fts.mark_superseded(conn, old_entry_id)
+            prefix = _ensure_prefix(name)
+            fts.insert_entry(
+                conn,
+                id=new_id,
                 path=path.name,
                 prefix=prefix,
-                description=str(post.metadata.get("description", "")),
-                tags=" ".join(post.metadata.get("tags", []) or []),
-                status=str(post.metadata.get("status", "active")),
-                entry_count=int(post.metadata.get("entry_count", 0)),
-                created=str(post.metadata.get("created", "")),
-                updated=str(post.metadata.get("updated", "")),
-                needs_compact=1 if post.metadata.get("needs_compact") else 0,
-            ),
-        )
+                timestamp=ts,
+                tags=" ".join(tags or target.tags),
+                content=body,
+                superseded=0,
+            )
+            fts.upsert_file(
+                conn,
+                fts.FileRow(
+                    path=path.name,
+                    prefix=prefix,
+                    description=str(post.metadata.get("description", "")),
+                    tags=" ".join(post.metadata.get("tags", []) or []),
+                    status=str(post.metadata.get("status", "active")),
+                    entry_count=int(post.metadata.get("entry_count", 0)),
+                    created=str(post.metadata.get("created", "")),
+                    updated=str(post.metadata.get("updated", "")),
+                    needs_compact=1 if post.metadata.get("needs_compact") else 0,
+                ),
+            )
     return new_id
 
 
