@@ -13,13 +13,15 @@ facts into the non-event files.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
-from .. import content_privacy
+from .. import content_privacy, privacy_scope
 from ..config import Config
 from ..logger import get
 from ..prompts import load as load_prompt
@@ -27,6 +29,7 @@ from ..session import store as session_store
 from ..store import entries as entries_mod
 from ..store import files as files_mod
 from ..store import fts
+from . import classifier_budget, llama_cpp
 from . import llm as llm_mod
 from . import tools as tools_mod
 
@@ -37,6 +40,8 @@ logger = get("openchronicle.writer")
 # (`search_memory` / `read_memory`) and should pull more on its own if a
 # specific fact seems to need older grounding.
 _PRIOR_DAY_ENTRIES = 8
+_LOGGED_WRITES = {"append", "create"}
+_ENTRY_WRITES = _LOGGED_WRITES | {"supersede"}
 
 
 @dataclass
@@ -48,6 +53,13 @@ class ClassifyResult:
     created_paths: list[str] = field(default_factory=list)
     iterations: int = 0
     skipped_reason: str = ""
+
+
+@dataclass(frozen=True)
+class _Source:
+    section: str
+    heading: str
+    body: str
 
 
 def classify_window(
@@ -78,11 +90,14 @@ def classify_window(
 
     with session_store.processing_lock(session_id), fts.cursor() as conn:
         entries_mod.write_preset_files(conn)
+        using_llama = cfg.model_for("classifier").llama_cpp
 
         focus_entries = _focus_entries_in_range(
             event_daily_path=event_daily_path,
             session_id=session_id,
-            start=start,
+            # Entry headings are minute precision. Include the boundary
+            # minute so a late reducer append in that minute stays eligible.
+            start=start.replace(second=0, microsecond=0) if using_llama else start,
             end=end,
         )
         if not focus_entries:
@@ -91,13 +106,17 @@ def classify_window(
                 skipped_reason="no session entries in window",
             )
 
-        timeline_text = _render_timeline_blocks(conn, start, timeline_end or end)
         prior_day_text = _render_prior_day(start) if include_prior_day else ""
+        if using_llama:
+            return _run_llama_batches(
+                cfg, conn, session_id, event_daily_path, focus_entries,
+                _timeline_sections(conn, start, timeline_end or end), prior_day_text,
+            )
 
         context = _assemble_context(
             event_daily_path=event_daily_path,
             focus_entries=focus_entries,
-            timeline_text=timeline_text,
+            timeline_text=_render_timeline_blocks(conn, start, timeline_end or end),
             prior_day_text=prior_day_text,
         )
 
@@ -170,7 +189,7 @@ def _classify_untimed(
     event_daily_path: str,
     just_written_entry_id: str,
 ) -> ClassifyResult:
-    with fts.cursor() as conn:
+    with session_store.processing_lock(session_id), fts.cursor() as conn:
         entries_mod.write_preset_files(conn)
         focus_entries = _focus_entries(
             event_daily_path=event_daily_path,
@@ -182,6 +201,8 @@ def _classify_untimed(
                 session_id=session_id,
                 skipped_reason=f"no entries found in {event_daily_path}",
             )
+        if cfg.model_for("classifier").llama_cpp:
+            return _run_llama_batches(cfg, conn, session_id, event_daily_path, focus_entries, [], "")
         context = _assemble_context(
             event_daily_path=event_daily_path,
             focus_entries=focus_entries,
@@ -268,9 +289,9 @@ def _focus_entries(
     return [parsed.entries[-1]] if parsed.entries else []
 
 
-def _render_timeline_blocks(
+def _timeline_sections(
     conn: sqlite3.Connection, start: datetime, end: datetime,
-) -> str:
+) -> list[_Source]:
     rows = conn.execute(
         """
         SELECT start_time, end_time, entries, apps_used
@@ -280,9 +301,7 @@ def _render_timeline_blocks(
         """,
         (start.isoformat(), end.isoformat()),
     ).fetchall()
-    if not rows:
-        return "(no timeline blocks recorded for this session)"
-    out: list[str] = []
+    out = []
     for r in rows:
         try:
             s = datetime.fromisoformat(r["start_time"]).strftime("%H:%M")
@@ -292,11 +311,19 @@ def _render_timeline_blocks(
         entries = json.loads(r["entries"] or "[]")
         header = f"[{s}-{e}]"
         if not entries:
-            out.append(f"{header} (no notable activity)")
-            continue
-        out.append(header)
-        out.extend(f"  - {entry}" for entry in entries)
-    return "\n".join(out)
+            out.append(_Source("timeline", header + " (no notable activity)", ""))
+        else:
+            out.append(_Source("timeline", header, "\n".join(f"  - {entry}" for entry in entries)))
+    return out
+
+
+def _render_timeline_blocks(conn: sqlite3.Connection, start: datetime, end: datetime) -> str:
+    sources = _timeline_sections(conn, start, end)
+    return "\n".join(_render_source(s) for s in sources) or "(no timeline blocks recorded for this session)"
+
+
+def _render_source(source: _Source) -> str:
+    return f"{source.heading}\n{source.body}" if source.body else source.heading
 
 
 def _render_prior_day(session_start: datetime) -> str:
@@ -376,7 +403,77 @@ def _render_index(conn: sqlite3.Connection) -> str:
     return "\n".join(lines)
 
 
+def _run_llama_batches(
+    cfg: Config, conn: sqlite3.Connection, session_id: str, event_daily_path: str,
+    focus_entries: list[files_mod.ParsedEntry], timeline: list[_Source], prior_day: str,
+) -> ClassifyResult:
+    conn.execute("CREATE TABLE IF NOT EXISTS classifier_batches (digest TEXT PRIMARY KEY)")
+    focus = [_Source("focus", f"### [{e.timestamp}] {{id: {e.id}}}", e.body.strip()) for e in focus_entries]
+    scope = privacy_scope.load().revision if content_privacy.enabled(cfg) else "off"
+    if len(prior_day.encode()) > 6_000:
+        prior_day = "\n".join(line for line in prior_day.splitlines() if line.startswith("### ["))[:3_000]
+        prior_day += "\nLook up the preceding day's bodies with the memory tools if needed."
+
+    def divide(source: _Source):
+        parts = llama_cpp.split_text(source.body) if len(source.body) > 256 else None
+        if parts is None:
+            return None
+        return replace(source, body=parts[0]), replace(source, body=parts[1])
+
+    def run(batch: list[_Source]) -> ClassifyResult:
+        focus_text = "\n\n".join(_render_source(s) for s in batch if s.section == "focus")
+        timeline_text = "\n\n".join(_render_source(s) for s in batch if s.section == "timeline")
+        parts = [f"Source file: {event_daily_path}", "## Session entries (focus — classify these)"]
+        parts.append(focus_text or "This part contains timeline excerpts. Use them as the primary evidence for this part.")
+        if timeline_text:
+            parts.extend(["## Timeline blocks covering this session", timeline_text])
+        if prior_day:
+            parts.extend(["## Preceding day (context, dedup anchor)", prior_day])
+        parts.append("Use search_memory or read_memory for other context and to check for duplicate facts.")
+        context = "\n\n".join(parts)
+        evidence = json.dumps([scope, session_id, event_daily_path, focus_text, timeline_text], ensure_ascii=False)
+        digest = hashlib.sha256(evidence.encode()).hexdigest()
+        if conn.execute("SELECT 1 FROM classifier_batches WHERE digest=?", (digest,)).fetchone():
+            return ClassifyResult(session_id, committed=True)
+        result = _run_tool_loop(cfg, conn, session_id=session_id, event_daily_path=event_daily_path, context=context)
+        if result.committed:
+            conn.execute("INSERT OR IGNORE INTO classifier_batches VALUES (?)", (digest,))
+        return result
+
+    result = ClassifyResult(session_id)
+    summaries = []
+    for batch_result in llama_cpp.batches(focus + timeline, run, divide):
+        result.written_ids.extend(batch_result.written_ids)
+        result.created_paths.extend(batch_result.created_paths)
+        result.iterations += batch_result.iterations
+        if not batch_result.committed:
+            return result
+        if batch_result.summary:
+            summaries.append(batch_result.summary)
+    result.committed = True
+    result.summary = "\n".join(summaries)
+    return result
+
+
 def _run_tool_loop(
+    cfg: Config,
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    event_daily_path: str,
+    context: str,
+) -> ClassifyResult:
+    with llama_cpp.classifier_http_scope(cfg.model_for("classifier")):
+        return _run_tool_loop_inner(
+            cfg,
+            conn,
+            session_id=session_id,
+            event_daily_path=event_daily_path,
+            context=context,
+        )
+
+
+def _run_tool_loop_inner(
     cfg: Config,
     conn: sqlite3.Connection,
     *,
@@ -403,14 +500,73 @@ def _run_tool_loop(
 
     state = tools_mod.CommitState()
     max_iter = cfg.writer.max_tool_iterations
+    model = cfg.model_for("classifier")
+    using_llama = model.llama_cpp
+    budget = None if using_llama else classifier_budget.load(cfg.classifier)
+    bounded = budget is not None or using_llama
+    write_failed = False
+    log_session = session_id if re.fullmatch(r"sess_[a-f0-9]{12}", session_id) else "unrecognized"
 
     for iteration in range(max_iter):
+        schemas = tools_mod.CLASSIFIER_TOOL_SCHEMAS
+        allowed_tools = tools_mod.TOOL_NAMES
+        call_messages = messages
+        call_options: dict[str, Any] = {}
+        remaining = max_iter - iteration
+        if using_llama:
+            call_options["tool_choice"] = "required"
+            if iteration == 0:
+                call_options["reserve_tokens"] = min(14_336, 2_048 + max(0, max_iter - 1) * (model.max_tokens or 0))
+        if bounded and max_iter >= 3 and remaining <= 3:
+            if remaining == 1:
+                if write_failed:
+                    logger.info("classifier %s: final commit deferred after a failed write", session_id)
+                    break
+                allowed_tools = {"commit"}
+                call_options["tool_choice"] = {"type": "function", "function": {"name": "commit"}}
+                note = (
+                    "本轮调用 commit 结束分类。summary 只总结此前成功写入的内容。"
+                    "如果没有新增记忆，summary 使用空字符串。"
+                )
+            elif remaining == 2:
+                allowed_tools = tools_mod.TOOL_NAMES - classifier_budget.READ_TOOLS
+                call_options["tool_choice"] = "required"
+                note = (
+                    "本轮禁止调用 read_memory 或 search_memory。"
+                    if using_llama
+                    else ""
+                ) + (
+                    "本轮是最后一次写入机会。用 create 同时建立新文件并写入首条记忆，"
+                    "或用 append 写入已有文件。如果无需写入，调用 commit。"
+                )
+            else:
+                note = "本次分类还剩三轮。最多再查重一次，随后完成已确认的写入，最后调用 commit。"
+            if using_llama:
+                # Keep system prompt and tool schemas frozen so local KV prefix cache stays hot
+                # across the final 3 rounds (dispatch still enforces allowed_tools; remaining==1
+                # forces commit via tool_choice, which Strata appends at the prompt tail).
+                if messages[-1]["role"] == "user":
+                    messages[-1] = {**messages[-1], "content": messages[-1]["content"] + "\n\n" + note}
+                else:
+                    messages.append({"role": "user", "content": note})
+                call_messages = messages
+            else:
+                schemas = [s for s in schemas if s["function"]["name"] in allowed_tools]
+                call_messages = [{**messages[0], "content": system + "\n\n" + note}, *messages[1:]]
+        write_failed = False
         try:
-            resp = llm_mod.call_llm(
-                cfg, "classifier",
-                messages=messages,
-                tools=tools_mod.TOOL_SCHEMAS,
-            )
+            try:
+                resp = llm_mod.call_llm(cfg, "classifier", messages=call_messages, tools=schemas, **call_options)
+            except llama_cpp.InputTooLong:
+                if iteration == 0:
+                    raise
+                compacted = classifier_budget.llama_read_receipts(call_messages)
+                resp = llm_mod.call_llm(cfg, "classifier", messages=compacted, tools=schemas, **call_options)
+        except llama_cpp.ContextLimit as exc:
+            if using_llama and iteration == 0:
+                raise
+            logger.warning("classifier %s: incomplete tool history (%s)", log_session, type(exc).__name__)
+            break
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "classifier %s: LLM call failed at iter %d: %s",
@@ -420,6 +576,19 @@ def _run_tool_loop(
 
         tool_calls = llm_mod.extract_tool_calls(resp)
         text = llm_mod.extract_text(resp)
+        if remaining <= 3 or not tool_calls:
+            choices = getattr(resp, "choices", None)
+            finish = getattr(choices[0], "finish_reason", None) if choices else None
+            if finish not in ("tool_calls", "stop", "length", "content_filter", "function_call"):
+                finish = "other"
+            names = [
+                name if isinstance(name, str) and name in tools_mod.TOOL_NAMES else "unknown"
+                for name in (call["name"] for call in tool_calls[:8])
+            ]
+            logger.info(
+                "classifier %s: round=%d finish=%s tools=%s calls=%d",
+                session_id, iteration + 1, finish, ",".join(names) or "none", len(tool_calls),
+            )
 
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": text or None}
         if tool_calls:
@@ -442,47 +611,70 @@ def _run_tool_loop(
 
         for i, call in enumerate(tool_calls):
             name = call["name"]
-            args = call["arguments"] or {}
-            # Resolve only an existing local file handle. Never restore entity
-            # values in generated bodies or return the vault to the model.
-            if isinstance(args.get("path"), str):
-                resolved = content_privacy.resolve_memory_path(args["path"])
-                try:
-                    exists = files_mod.memory_path(resolved).exists()
-                except ValueError:
-                    exists = False
-                if exists:
-                    args = {**args, "path": resolved}
-            if isinstance(args.get("old_entry_id"), str):
-                args = {**args, "old_entry_id": content_privacy.restore_handles(args["old_entry_id"])}
-            # Hard guard: never let the classifier write back to event-*.
-            if name in {"append", "create", "supersede", "flag_compact"}:
-                target_path = str(args.get("path") or "")
-                if target_path.startswith("event-"):
-                    result = {
-                        "error": (
-                            f"forbidden: classifier cannot write to {target_path}. "
-                            "event-daily is owned by the reducer."
-                        ),
-                    }
-                    messages.append(_tool_response(assistant_msg, i, name, result))
-                    continue
+            args = call["arguments"] if isinstance(call["arguments"], dict) else {}
+            try:
+                # Resolve only an existing local file handle. Never restore entity
+                # values in generated bodies or return the vault to the model.
+                if isinstance(args.get("path"), str):
+                    resolved = content_privacy.resolve_memory_path(args["path"])
+                    try:
+                        exists = files_mod.memory_path(resolved).exists()
+                    except ValueError:
+                        exists = False
+                    if exists:
+                        args = {**args, "path": resolved}
+                if isinstance(args.get("old_entry_id"), str):
+                    args = {**args, "old_entry_id": content_privacy.restore_handles(args["old_entry_id"])}
+            except Exception as exc:
+                if name in _LOGGED_WRITES:
+                    _log_write_error(log_session, iteration + 1, name, tools_mod.write_exception(exc))
+                raise
 
-            if name not in tools_mod.TOOL_NAMES:
+            if (name in _ENTRY_WRITES or name == "flag_compact") and str(args.get("path") or "").startswith("event-"):
+                result = tools_mod.write_error(tools_mod.WriteError.FORBIDDEN_EVENT_FILE)
+            elif name not in tools_mod.TOOL_NAMES:
                 result = {"error": f"unknown tool: {name}"}
+            elif name not in allowed_tools:
+                result = tools_mod.write_error(tools_mod.WriteError.UNAVAILABLE_IN_ROUND)
+            elif name in _LOGGED_WRITES and not args:
+                result = tools_mod.write_error(tools_mod.WriteError.INVALID_ARGUMENTS)
+            elif name == "commit" and write_failed:
+                result = {"error": "fix the failed write before committing"}
             else:
                 try:
+                    if bounded and name in classifier_budget.READ_TOOLS:
+                        args = classifier_budget.bound_lookup(name, args)
                     result = tools_mod.dispatch(
                         name, args, conn=conn,
                         soft_limit_tokens=cfg.writer.soft_limit_tokens,
                         state=state,
+                        require_initial_entry=True,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    result = {"error": f"tool crashed: {exc}"}
-                    logger.exception("classifier tool %s failed", name)
+                    if name in _LOGGED_WRITES:
+                        result = tools_mod.write_exception(exc)
+                    else:
+                        result = {"error": f"tool crashed: {exc}"}
+                        logger.exception("classifier tool %s failed", name)
+                if name in classifier_budget.READ_TOOLS:
+                    if using_llama:
+                        result = classifier_budget.bound_llama_result(result, len(tool_calls))
+                    elif budget is not None:
+                        result = budget.bound_result(result, len(tool_calls))
+            if name in _ENTRY_WRITES and "error" in result:
+                if name in _LOGGED_WRITES:
+                    _log_write_error(log_session, iteration + 1, name, result)
+                if result.get("error_code") != tools_mod.WriteError.FORBIDDEN_EVENT_FILE:
+                    write_failed = True
             messages.append(_tool_response(assistant_msg, i, name, result))
 
+        if write_failed:
+            state.committed = False
         if state.committed:
+            logger.info(
+                "classifier %s: commit executed round=%d entries=%d",
+                session_id, iteration + 1, len(state.written_ids),
+            )
             return ClassifyResult(
                 session_id=session_id,
                 committed=True,
@@ -499,6 +691,17 @@ def _run_tool_loop(
         written_ids=list(state.written_ids),
         created_paths=list(state.created_paths),
         iterations=max_iter,
+    )
+
+
+def _log_write_error(session_id: str, round_number: int, name: str, result: dict[str, Any]) -> None:
+    try:
+        category = tools_mod.WriteError(result.get("error_code"))
+    except (TypeError, ValueError):
+        category = tools_mod.WriteError.UNEXPECTED_ERROR
+    logger.warning(
+        "classifier %s: write failed round=%d tool=%s category=%s",
+        session_id, round_number, name, category,
     )
 
 

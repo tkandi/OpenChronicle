@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from .. import content_privacy
@@ -22,6 +23,48 @@ class CommitState:
     written_ids: list[str] = field(default_factory=list)
     created_paths: list[str] = field(default_factory=list)
     flagged_compact: list[str] = field(default_factory=list)
+
+
+class WriteError(StrEnum):
+    INVALID_ARGUMENTS = "invalid_arguments"
+    INVALID_PATH = "invalid_path"
+    MISSING_CONTENT = "missing_content"
+    MISSING_DESCRIPTION = "missing_description"
+    FILE_EXISTS = "file_exists"
+    FILE_NOT_FOUND = "file_not_found"
+    PERMISSION_DENIED = "permission_denied"
+    PRIVACY_BLOCKED = "privacy_blocked"
+    INDEX_INTEGRITY_ERROR = "index_integrity_error"
+    INDEX_OPERATIONAL_ERROR = "index_operational_error"
+    INDEX_ERROR = "index_error"
+    IO_ERROR = "io_error"
+    VALIDATION_ERROR = "validation_error"
+    FORBIDDEN_EVENT_FILE = "forbidden_event_file"
+    UNAVAILABLE_IN_ROUND = "unavailable_in_round"
+    UNEXPECTED_ERROR = "unexpected_error"
+
+
+def write_error(category: WriteError) -> dict[str, Any]:
+    return {"error": category.value.replace("_", " "), "error_code": category.value}
+
+
+def write_exception(exc: Exception) -> dict[str, Any]:
+    # Exception messages and tracebacks may contain data from the tool call.
+    for exception_type, category in (
+        (FileExistsError, WriteError.FILE_EXISTS),
+        (FileNotFoundError, WriteError.FILE_NOT_FOUND),
+        (PermissionError, WriteError.PERMISSION_DENIED),
+        (content_privacy.PrivacyBlocked, WriteError.PRIVACY_BLOCKED),
+        (sqlite3.IntegrityError, WriteError.INDEX_INTEGRITY_ERROR),
+        (sqlite3.OperationalError, WriteError.INDEX_OPERATIONAL_ERROR),
+        (sqlite3.Error, WriteError.INDEX_ERROR),
+        (OSError, WriteError.IO_ERROR),
+        ((KeyError, TypeError), WriteError.INVALID_ARGUMENTS),
+        (ValueError, WriteError.VALIDATION_ERROR),
+    ):
+        if isinstance(exc, exception_type):
+            return write_error(category)
+    return write_error(WriteError.UNEXPECTED_ERROR)
 
 
 # ─── tool implementations ────────────────────────────────────────────────
@@ -77,14 +120,18 @@ def tool_append(
     tags: list[str],
     soft_limit_tokens: int,
     state: CommitState,
+    check_duplicate: bool = False,
 ) -> dict[str, Any]:
     try:
         entry_id = entries_mod.append_entry(
             conn, name=path, content=content, tags=tags,
             soft_limit_tokens=soft_limit_tokens,
+            check_duplicate=check_duplicate or files_mod.memory_path(path).name in state.created_paths,
         )
+    except entries_mod.EntryAlreadyExists as exc:
+        return {"ok": True, "id": exc.entry_id, "path": path, "already_present": True}
     except (FileNotFoundError, ValueError) as exc:
-        return {"error": str(exc)}
+        return write_exception(exc)
     state.written_ids.append(entry_id)
     return {"ok": True, "id": entry_id, "path": path}
 
@@ -96,7 +143,28 @@ def tool_create(
     description: str,
     tags: list[str],
     state: CommitState,
+    content: str | None = None,
+    soft_limit_tokens: int | None = None,
 ) -> dict[str, Any]:
+    if content is not None:
+        if not isinstance(content, str) or not content.strip():
+            return write_error(WriteError.MISSING_CONTENT)
+        if not isinstance(description, str) or not description.strip():
+            return write_error(WriteError.MISSING_DESCRIPTION)
+        try:
+            entry_id = entries_mod.append_entry(
+                conn, name=path, content=content, tags=tags,
+                soft_limit_tokens=soft_limit_tokens, create_description=description,
+                check_duplicate=True,
+            )
+        except entries_mod.EntryAlreadyExists as exc:
+            return {"ok": True, "id": exc.entry_id, "path": path, "already_present": True}
+        except (FileExistsError, ValueError) as exc:
+            return write_exception(exc)
+        state.created_paths.append(files_mod.memory_path(path).name)
+        state.written_ids.append(entry_id)
+        return {"ok": True, "id": entry_id, "path": path}
+
     try:
         entries_mod.create_file(conn, name=path, description=description, tags=tags)
     except (FileExistsError, ValueError) as exc:
@@ -270,6 +338,29 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 TOOL_NAMES = {t["function"]["name"] for t in TOOL_SCHEMAS}
 
+# The older writer can prepare an empty file. The classifier needs to finish
+# a new memory in a single writable round before it can commit.
+_CREATE = next(t for t in TOOL_SCHEMAS if t["function"]["name"] == "create")
+_CREATE_PARAMETERS = _CREATE["function"]["parameters"]
+CLASSIFIER_TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "create",
+            "description": "Create a new non-event memory file and write its first entry in one call.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    **_CREATE_PARAMETERS["properties"],
+                    "content": {"type": "string", "description": "The first durable fact to write."},
+                },
+                "required": [*_CREATE_PARAMETERS["required"], "content"],
+            },
+        },
+    } if tool is _CREATE else tool
+    for tool in TOOL_SCHEMAS
+]
+
 
 def dispatch(
     name: str,
@@ -278,7 +369,25 @@ def dispatch(
     conn: sqlite3.Connection,
     soft_limit_tokens: int,
     state: CommitState,
+    require_initial_entry: bool = False,
 ) -> dict[str, Any]:
+    if require_initial_entry and name in {"append", "create"}:
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return write_error(WriteError.INVALID_PATH)
+        try:
+            files_mod.memory_path(path)
+            files_mod.validate_prefix(path)
+        except ValueError:
+            return write_error(WriteError.INVALID_PATH)
+        content = args.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return write_error(WriteError.MISSING_CONTENT)
+        tags = args.get("tags")
+        if tags is not None and (not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags)):
+            return write_error(WriteError.INVALID_ARGUMENTS)
+        if name == "create" and not isinstance(args.get("description"), str):
+            return write_error(WriteError.MISSING_DESCRIPTION)
     if name == "read_memory":
         return tool_read_memory(conn, path=args["path"], tail_n=args.get("tail_n", 10))
     if name == "search_memory":
@@ -296,14 +405,18 @@ def dispatch(
             tags=list(args.get("tags", []) or []),
             soft_limit_tokens=soft_limit_tokens,
             state=state,
+            check_duplicate=require_initial_entry,
         )
     if name == "create":
+        content = args.get("content") if require_initial_entry else None
         return tool_create(
             conn,
             path=args["path"],
             description=args["description"],
             tags=list(args.get("tags", []) or []),
             state=state,
+            content=content,
+            soft_limit_tokens=soft_limit_tokens,
         )
     if name == "supersede":
         return tool_supersede(

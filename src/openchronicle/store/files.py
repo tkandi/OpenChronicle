@@ -106,8 +106,10 @@ def _lock_for(path: Path) -> threading.Lock:
 
 @contextlib.contextmanager
 def file_lock(path: Path) -> Iterator[None]:
-    """Serialize concurrent writers on a single memory-file path."""
-    with _lock_for(path):
+    """Serialize writers from daemon workers and separate CLI processes."""
+    from ..session.store import processing_lock
+
+    with _lock_for(path), processing_lock("memory file " + str(path.resolve())):
         yield
 
 ENTRY_HEADING_RE = re.compile(

@@ -134,6 +134,33 @@ def test_timeline_shutdown_preserves_pending_split_window(isolated, monkeypatch)
         assert not timeline_store.has_window(conn, start, end)
 
 
+def test_classifier_restarts_at_uncommitted_source_batch(isolated, monkeypatch):
+    cfg = _config()
+    name = "event-2026-12-08.md"
+    session_id = "sess_0123456789ab"
+    attempts = []
+    fail_second = True
+
+    def run(_cfg, _conn, *, context, **_kwargs):
+        sources = [mark for mark in ("FIRST_SOURCE", "SECOND_SOURCE") if mark in context]
+        if len(sources) == 2:
+            raise llama_cpp.InputTooLong
+        attempts.extend(sources)
+        return classifier.ClassifyResult(session_id, committed=not (fail_second and sources == ["SECOND_SOURCE"]))
+
+    monkeypatch.setattr(classifier, "_run_tool_loop", run)
+    with fts.cursor() as conn:
+        entries.create_file(conn, name=name, description="Synthetic", tags=["event"])
+        for mark in ("FIRST_SOURCE", "SECOND_SOURCE"):
+            entries.append_entry(conn, name=name, content=mark + " extensive evidence" * 1000,
+                                 tags=[f"sid:{session_id}"])
+    first = classifier.classify_after_reduce(cfg, session_id=session_id, event_daily_path=name)
+    assert not first.committed and attempts == ["FIRST_SOURCE", "SECOND_SOURCE"]
+    fail_second = False
+    second = classifier.classify_after_reduce(cfg, session_id=session_id, event_daily_path=name)
+    assert second.committed and attempts == ["FIRST_SOURCE", "SECOND_SOURCE", "SECOND_SOURCE"]
+
+
 def test_repeated_capture_reference_keeps_time_and_full_evidence_in_each_split(tmp_path,monkeypatch):
     monkeypatch.setenv("OPENCHRONICLE_ROOT",str(tmp_path))
     paths.ensure_dirs()
@@ -185,3 +212,63 @@ def test_terminal_retry_is_bounded_and_resumes_after_timeline_catches_up(tmp_pat
     with fts.cursor() as conn:
         timeline_store.set_scan_end(conn,session_tick.datetime.now().astimezone()-timedelta(minutes=15))
     assert not session_tick._defer_backlog_retry(conf,60)
+
+
+def test_classifier_llama_preserves_kv_prefix_in_final_three_rounds(isolated, monkeypatch):
+    from openchronicle.writer import tools as tools_mod
+
+    cfg = _config()
+    cfg.writer.max_tool_iterations = 5
+    seen: list[tuple[list[dict], list[dict], object]] = []
+
+    def _call(name: str, args: dict, cid: str):
+        fn = SimpleNamespace(name=name, arguments=json.dumps(args, ensure_ascii=False))
+        return SimpleNamespace(id=cid, function=fn)
+
+    def _reply(calls: list):
+        msg = SimpleNamespace(content=None, tool_calls=calls)
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg, finish_reason="tool_calls")])
+
+    def fake_call_llm(_cfg, stage, *, messages, tools=None, tool_choice="auto", **_kwargs):
+        assert stage == "classifier"
+        # Snapshot copies so subsequent appends cannot mask mutations.
+        seen.append(([dict(m) for m in messages], list(tools or []), tool_choice))
+        r = len(seen)
+        if r <= 3:
+            return _reply([_call("search_memory", {"query": f"q{r}"}, f"c{r}")])
+        if r == 4:
+            # Remaining == 2: read_memory must still be rejected by dispatcher, append succeeds.
+            return _reply([
+                _call("read_memory", {"path": "user-preferences.md"}, "c4_read"),
+                _call("append", {
+                    "path": "user-preferences.md",
+                    "content": "KV prefix stayed frozen.",
+                    "tags": ["test"],
+                }, "c4_write"),
+            ])
+        return _reply([_call("commit", {"summary": "done"}, "c5")])
+
+    monkeypatch.setattr(llm, "call_llm", fake_call_llm)
+    with fts.cursor() as conn:
+        entries.write_preset_files(conn)
+        result = classifier._run_tool_loop(
+            cfg, conn, session_id="sess_kvprefix01", event_daily_path="event-2026-12-19.md", context="ctx",
+        )
+
+    assert result.committed is True
+    assert len(seen) == 5
+    first_system = seen[0][0][0]
+    for idx, (msgs, tools, choice) in enumerate(seen):
+        assert msgs[0] == first_system
+        assert tools == tools_mod.CLASSIFIER_TOOL_SCHEMAS
+        if idx > 0:
+            prev_msgs = seen[idx - 1][0]
+            assert msgs[: len(prev_msgs)] == prev_msgs
+        if idx < 4:
+            assert choice == "required"
+        else:
+            assert choice == {"type": "function", "function": {"name": "commit"}}
+    # Round 4's read_memory call must have been blocked by allowed_tools enforcement.
+    round5_tools = [m for m in seen[4][0] if m["role"] == "tool" and m.get("tool_call_id") == "c4_read"]
+    assert len(round5_tools) == 1
+    assert "unavailable" in round5_tools[0]["content"].lower() or "error" in round5_tools[0]["content"].lower()

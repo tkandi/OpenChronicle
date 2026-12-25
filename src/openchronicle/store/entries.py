@@ -20,6 +20,12 @@ from . import fts
 logger = get("openchronicle.store")
 
 
+class EntryAlreadyExists(Exception):
+    def __init__(self, entry_id: str):
+        super().__init__("memory entry already exists")
+        self.entry_id = entry_id
+
+
 def _now_iso_minute() -> str:
     return datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M")
 
@@ -73,6 +79,34 @@ def create_file(
     return path
 
 
+@contextlib.contextmanager
+def _new_file_index(conn: sqlite3.Connection, path: Path):
+    """Keep a new file and its first index entry together on write failure."""
+    conn.execute("SAVEPOINT create_memory_entry")
+    try:
+        yield
+        conn.execute("RELEASE create_memory_entry")
+    except BaseException:
+        try:
+            conn.execute("ROLLBACK TO create_memory_entry")
+            conn.execute("RELEASE create_memory_entry")
+        finally:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _check_duplicate(conn: sqlite3.Connection, path: Path, markdown: str, body: str) -> None:
+    for entry in files_mod._parse_entries(markdown):
+        if entry.superseded_by or _body_is_striked(entry.body) or entry.body.strip() != body:
+            continue
+        if not conn.execute(
+            "SELECT 1 FROM entries WHERE path=? AND id=? AND content=? AND superseded=0",
+            (path.name, entry.id, body),
+        ).fetchone():
+            raise sqlite3.IntegrityError("matching Markdown entry is missing from the index")
+        raise EntryAlreadyExists(entry.id)
+
+
 def append_entry(
     conn: sqlite3.Connection,
     *,
@@ -80,24 +114,41 @@ def append_entry(
     content: str,
     tags: list[str],
     soft_limit_tokens: int | None = None,
+    create_description: str | None = None,
+    check_duplicate: bool = False,
 ) -> str:
-    """Append a new entry, returning its id."""
+    """Append an entry, optionally checking for an identical active entry under the lock."""
     path = files_mod.memory_path(name)
-    if not path.exists():
-        raise FileNotFoundError(f"{path.name} does not exist; call create_file first")
     prefix = _ensure_prefix(name)
 
     ts = _now_iso_minute()
     entry_id = make_id(ts)
     heading = files_mod.render_heading(timestamp=ts, entry_id=entry_id, tags=tags)
     body = content.strip()
+    if create_description is not None and (not create_description.strip() or not body):
+        raise ValueError("new memory files require a description and a first entry")
 
     # Lock the read-modify-write so a concurrent classifier appending to
     # the same file can't read the same base, append, and clobber this
     # write — both writes claim "+1 entry" but only one entry survives
     # while the FTS index keeps both, leaving file/index inconsistent.
     with files_mod.file_lock(path):
-        post = frontmatter.load(path)
+        if path.exists():
+            if create_description is not None and not check_duplicate:
+                raise FileExistsError(f"{path.name} already exists")
+            post = frontmatter.load(path)
+            if check_duplicate:
+                _check_duplicate(conn, path, post.content, body)
+            if create_description is not None:
+                raise FileExistsError(f"{path.name} already exists")
+            index_transaction = contextlib.nullcontext()
+        else:
+            if create_description is None:
+                raise FileNotFoundError(f"{path.name} does not exist; call create_file first")
+            post = frontmatter.Post(
+                content="", **files_mod.default_frontmatter(description=create_description, tags=tags),
+            )
+            index_transaction = _new_file_index(conn, path)
         current = post.content.rstrip()
         new_block = f"\n\n{heading}\n{body}\n" if current else f"{heading}\n{body}\n"
         post.content = current + new_block
@@ -112,36 +163,34 @@ def append_entry(
                 logger.info("flagged %s for compact (est %d tokens > %d)",
                             path.name, est_tokens, soft_limit_tokens)
 
-        files_mod.atomic_write_text(path, frontmatter.dumps(post) + "\n")
+        with index_transaction:
+            files_mod.atomic_write_text(path, frontmatter.dumps(post) + "\n")
 
-        # Update FTS inside the lock too — a concurrent appender that
-        # observes the file post-write must also observe the matching
-        # FTS row, otherwise rebuild_index sees a row pointing at an
-        # entry that "doesn't exist" until the second writer commits.
-        fts.insert_entry(
-            conn,
-            id=entry_id,
-            path=path.name,
-            prefix=prefix,
-            timestamp=ts,
-            tags=" ".join(tags),
-            content=body,
-            superseded=0,
-        )
-        fts.upsert_file(
-            conn,
-            fts.FileRow(
+            # Keep the Markdown update and its index writes under the same file lock.
+            fts.insert_entry(
+                conn,
+                id=entry_id,
                 path=path.name,
                 prefix=prefix,
-                description=str(post.metadata.get("description", "")),
-                tags=" ".join(post.metadata.get("tags", []) or []),
-                status=str(post.metadata.get("status", "active")),
-                entry_count=int(post.metadata.get("entry_count", 0)),
-                created=str(post.metadata.get("created", "")),
-                updated=str(post.metadata.get("updated", "")),
-                needs_compact=1 if post.metadata.get("needs_compact") else 0,
-            ),
-        )
+                timestamp=ts,
+                tags=" ".join(tags),
+                content=body,
+                superseded=0,
+            )
+            fts.upsert_file(
+                conn,
+                fts.FileRow(
+                    path=path.name,
+                    prefix=prefix,
+                    description=str(post.metadata.get("description", "")),
+                    tags=" ".join(post.metadata.get("tags", []) or []),
+                    status=str(post.metadata.get("status", "active")),
+                    entry_count=int(post.metadata.get("entry_count", 0)),
+                    created=str(post.metadata.get("created", "")),
+                    updated=str(post.metadata.get("updated", "")),
+                    needs_compact=1 if post.metadata.get("needs_compact") else 0,
+                ),
+            )
     return entry_id
 
 

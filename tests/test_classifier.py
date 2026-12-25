@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +13,16 @@ import pytest
 
 from openchronicle import config as config_mod
 from openchronicle import paths
+from openchronicle.session import store as session_store
+from openchronicle.session import tick as session_tick
 from openchronicle.store import entries as entries_mod
+from openchronicle.store import files as files_mod
 from openchronicle.store import fts
 from openchronicle.writer import classifier as classifier_mod
+from openchronicle.writer import classifier_budget as budget_mod
 from openchronicle.writer import llm as llm_mod
-
+from openchronicle.writer import session_reducer
+from openchronicle.writer import tools as tools_mod
 
 _TZ = timezone(timedelta(hours=8))
 
@@ -166,3 +174,258 @@ def test_classifier_skips_when_event_daily_missing(ac_root: Path) -> None:
     )
     assert result.committed is False
     assert "no entries" in result.skipped_reason
+
+
+class _ByteTokenizer:
+    def encode(self, text, *, add_special_tokens=False):
+        return SimpleNamespace(ids=list(text.encode()))
+
+    def decode(self, ids, *, skip_special_tokens=False):
+        return bytes(ids).decode(errors="ignore")
+
+
+def _test_budget(limit):
+    renderer = SimpleNamespace(
+        IMAGE_PLACEHOLDER="<image>",
+        encode_messages=lambda messages, **kwargs: json.dumps(messages, ensure_ascii=False),
+    )
+    return budget_mod.ClassifierBudget(limit, _ByteTokenizer(), renderer)
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_classifier_budget_keeps_memory_write_and_commit_reachable(ac_root, monkeypatch, duplicate):
+    budget = _test_budget(40_000)
+    monkeypatch.setattr(budget_mod, "load", lambda _: budget)
+    total_rounds = 11 if duplicate else 12
+    calls = []
+    captured_lookups = []
+
+    def search(conn, *, query, top_k, include_superseded):
+        captured_lookups.append(top_k)
+        content = ("User prefers synthetic blue. " if duplicate else "") + "memory " * 5000
+        return {"results": [{"id": "existing", "path": "user-preferences.md", "content": content}]}
+
+    monkeypatch.setattr(tools_mod, "tool_search_memory", search)
+
+    def completion(**kwargs):
+        messages, tools = kwargs["messages"], kwargs["tools"]
+        calls.append((messages, tools))
+        i = len(calls)
+        assert budget.count(messages, tools) <= budget.limit
+        assert "SYNTHETIC_FOCUS" in messages[1]["content"]
+        assert "部分内容因输入预算已省略" in messages[1]["content"]
+        call_ids = [
+            call["id"] for m in messages if m["role"] == "assistant"
+            for call in m["tool_calls"]
+        ]
+        assert call_ids == [m["tool_call_id"] for m in messages if m["role"] == "tool"]
+        if i <= 10:
+            assert kwargs["tool_choice"] == "auto"
+            return _response([_tool_call("search_memory", {"query": "test", "top_k": 100}, f"r{i}")])
+        if i == 11:
+            assert not {t["function"]["name"] for t in tools} & budget_mod.READ_TOOLS
+            assert kwargs["tool_choice"] == "required"
+            if duplicate:
+                assert "User prefers synthetic blue." in messages[-1]["content"]
+            if not duplicate:
+                return _response([_tool_call("append", {
+                    "path": "user-preferences.md", "content": "User prefers synthetic blue.", "tags": ["test"],
+                }, f"r{i}")])
+        else:
+            assert {t["function"]["name"] for t in tools} == {"commit"}
+            assert kwargs["tool_choice"] == {"type": "function", "function": {"name": "commit"}}
+        return _response([_tool_call("commit", {"summary": ""}, f"r{i}")])
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    cfg = config_mod.load(ac_root / "config.toml")
+    context = (
+        "## Session entries (focus — classify these)\nSYNTHETIC_FOCUS"
+        "\n\n## Timeline blocks covering this session\n" + "events " * 7000
+        + "\n\nIf you need earlier history or adjacent entity files, search memory."
+    )
+    with fts.cursor() as conn:
+        entries_mod.write_preset_files(conn)
+        if duplicate:
+            entries_mod.append_entry(
+                conn, name="user-preferences.md", content="User prefers synthetic blue.", tags=["test"],
+            )
+        result = classifier_mod._run_tool_loop(
+            cfg, conn, session_id="synthetic", event_daily_path="event-2026-04-23.md", context=context,
+        )
+        indexed = conn.execute("SELECT COUNT(*) FROM entries WHERE path='user-preferences.md'").fetchone()[0]
+    assert result.committed
+    assert result.iterations == len(calls) == total_rounds
+    assert captured_lookups == [4] * 10
+    assert len(result.written_ids) == (0 if duplicate else 1)
+    assert indexed == 1
+    assert (paths.memory_dir() / "user-preferences.md").read_text().count("User prefers synthetic blue.") == indexed
+
+
+def test_classifier_budget_blocks_unfittable_request_before_inference(ac_root, monkeypatch):
+    monkeypatch.setattr(budget_mod, "load", lambda _: _test_budget(10))
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kw: pytest.fail("sent oversized input")))
+    with pytest.raises(budget_mod.ClassifierBudgetError, match="exceeds"):
+        llm_mod.call_llm(
+            config_mod.load(), "classifier", messages=[{"role": "user", "content": "required input " * 10}],
+        )
+
+
+@pytest.mark.parametrize("write_mode", ["create", "repeat", "missing_content", "index_error"])
+def test_classifier_late_create_writes_first_entry_or_defers_commit(ac_root, monkeypatch, write_mode):
+    monkeypatch.setattr(budget_mod, "load", lambda _: _test_budget(40_000))
+    cfg = config_mod.load(ac_root / "config.toml")
+    cfg.writer.max_tool_iterations = 3
+    target = "project-fixture.md"
+    fact = "Synthetic project releases always use the blue artifact bucket."
+    args = {"path": target, "description": "Synthetic project conventions", "tags": ["fixture"]}
+    if write_mode != "missing_content":
+        args["content"] = fact
+    rounds = []
+
+    def completion(**kwargs):
+        rounds.append(kwargs["tool_choice"])
+        if len(rounds) == 1:
+            return _response([_tool_call("search_memory", {"query": "artifact bucket"}, "r1")])
+        if len(rounds) == 2:
+            create = next(t["function"] for t in kwargs["tools"] if t["function"]["name"] == "create")
+            assert "content" in create["parameters"]["required"]
+            return _response([_tool_call("create", args, "r2")])
+        assert kwargs["tool_choice"] == {"type": "function", "function": {"name": "commit"}}
+        return _response([_tool_call("commit", {"summary": ""}, "r3")])
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=completion))
+    if write_mode == "index_error":
+        def fail_file_index(*args, **kwargs):
+            raise RuntimeError("synthetic file index failure")
+
+        monkeypatch.setattr(fts, "upsert_file", fail_file_index)
+
+    with fts.cursor() as conn:
+        if write_mode == "repeat":
+            entries_mod.append_entry(conn, name=target, content=fact, tags=["fixture"],
+                                     create_description="Synthetic project conventions")
+        result = classifier_mod._run_tool_loop(
+            cfg, conn, session_id="synthetic", event_daily_path="event-2026-04-23.md", context=fact,
+        )
+        indexed = conn.execute("SELECT id,content FROM entries WHERE path=?", (target,)).fetchall()
+        file_row = conn.execute("SELECT entry_count FROM files WHERE path=?", (target,)).fetchone()
+
+    memory_path = paths.memory_dir() / target
+    if write_mode in {"create", "repeat"}:
+        assert result.committed
+        assert len(result.written_ids) == (write_mode == "create")
+        assert len(rounds) == 3
+        parsed = entries_mod.files_mod.read_file(memory_path)
+        assert [(entry.id, entry.body) for entry in parsed.entries] == [tuple(row) for row in indexed]
+        assert len(parsed.entries) == file_row[0] == 1
+    else:
+        assert not result.committed
+        assert len(rounds) == 2
+        assert not memory_path.exists()
+        assert indexed == [] and file_row is None
+
+
+def test_classifier_logs_partial_write_and_retries_append_once(ac_root, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="openchronicle.writer")
+    caplog.set_level(logging.INFO, logger="openchronicle.session")
+    monkeypatch.setattr(budget_mod, "load", lambda _: _test_budget(40_000))
+    monkeypatch.setenv("OPENCHRONICLE_LLM_MOCK", "0")
+    cfg = config_mod.load()
+    sid = "sess_0123456789ab"
+    now = datetime.now().astimezone()
+    start, end = now - timedelta(minutes=10), now - timedelta(minutes=1)
+    event = f"event-{start:%Y-%m-%d}.md"
+    target = "project-synthetic-private-name.md"
+    fact = "SYNTHETIC_APPEND_BODY"
+    create_body = "SYNTHETIC_REJECTED_CREATE_BODY"
+    key = "SYNTHETIC_BEARER_KEY_NOT_FOR_LOGGING"
+    queries = [
+        _response([_tool_call("search_memory", {"query": "fixture"}, f"search-{i}")])
+        for i in range(10)
+    ]
+    append = _tool_call("append", {"path": target, "content": fact, "tags": ["fixture"]}, "append")
+    initial = iter([*queries, _response([
+        _tool_call("create", {"path": target, "description": key, "content": create_body,
+                             "tags": ["fixture"]}, "create"),
+        append,
+    ])])
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kw: next(initial)))
+
+    with fts.cursor() as conn:
+        entries_mod.create_file(conn, name=target, description="Existing fixture", tags=["fixture"])
+        entries_mod.create_file(conn, name=event, description="Synthetic session", tags=["event"])
+        entries_mod.append_entry(conn, name=event, content="Synthetic activity summary", tags=[f"sid:{sid}"])
+        session_store.insert(conn, session_store.SessionRow(id=sid, start_time=start, end_time=end, status="reduced"))
+    caplog.clear()
+
+    session_tick.classify_reduced(cfg, session_reducer.ReduceResult(
+        session_id=sid, start_time=start, end_time=end, path=event, succeeded=True, written=False,
+    ))
+    with fts.cursor() as conn:
+        row = session_store.get_by_id(conn, sid)
+        assert row.last_error == session_store.CLASSIFICATION_PENDING
+        assert row.classified_end is None
+        indexed = conn.execute("SELECT id, content FROM entries WHERE path=?", (target,)).fetchall()
+        assert len(indexed) == 1 and indexed[0]["content"] == fact
+        entry_id = indexed[0]["id"]
+        session_store.mark_classification_pending(conn, sid, next_retry_at=now - timedelta(seconds=1))
+    md = files_mod.read_file(paths.memory_dir() / target)
+    assert [(e.id, e.body) for e in md.entries] == [(entry_id, fact)]
+
+    retry_rounds = []
+
+    def retry_completion(**kwargs):
+        messages = kwargs["messages"]
+        retry_rounds.append(len(messages))
+        if len(retry_rounds) == 1:
+            return _response([append])
+        assert json.loads(messages[-1]["content"])["already_present"] is True
+        assert json.loads(messages[-1]["content"])["id"] == entry_id
+        return _response([_tool_call("commit", {"summary": ""}, "commit")])
+
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=retry_completion))
+    assert session_tick.retry_once(cfg) == 1
+    with fts.cursor() as conn:
+        finished = session_store.get_by_id(conn, sid)
+        assert finished.classified_end == end and not finished.last_error and finished.next_retry_at is None
+        assert [tuple(r) for r in conn.execute("SELECT id, content FROM entries WHERE path=?", (target,))] == [(entry_id, fact)]
+        assert conn.execute("SELECT entry_count FROM files WHERE path=?", (target,)).fetchone()[0] == 1
+    md = files_mod.read_file(paths.memory_dir() / target)
+    assert [(e.id, e.body) for e in md.entries] == [(entry_id, fact)]
+    assert md.entry_count == 1
+
+    failures = [r for r in caplog.records if "write failed round=" in r.getMessage()]
+    assert [r.getMessage() for r in failures] == [
+        f"classifier {sid}: write failed round=11 tool=create category=file_exists",
+    ]
+    assert all(r.exc_info is None for r in failures)
+    assert "terminal classification completed: entries=0" in caplog.text
+    assert all(value not in caplog.text for value in (key, target, fact, create_body))
+
+
+@pytest.mark.parametrize(("tool", "exception_type", "category"), [
+    ("append", FileNotFoundError, "file_not_found"),
+    ("create", PermissionError, "permission_denied"),
+    ("append", sqlite3.OperationalError, "index_operational_error"),
+])
+def test_classifier_write_exception_log_has_only_safe_category(ac_root, monkeypatch, caplog, tool, exception_type, category):
+    monkeypatch.setenv("OPENCHRONICLE_LLM_MOCK", "0")
+    cfg = config_mod.load()
+    cfg.writer.max_tool_iterations = 1
+    sid = "sess_abcdef012345"
+    marker = "SYNTHETIC_SECRET_IN_EXCEPTION"
+    args = {"path": "topic-fixture.md", "content": "SYNTHETIC_PRIVATE_BODY", "tags": ["fixture"],
+            "description": "SYNTHETIC_PRIVATE_DESCRIPTION"}
+
+    def fail(*args, **kwargs):
+        raise exception_type(marker)
+
+    monkeypatch.setattr(entries_mod, "append_entry", fail)
+    monkeypatch.setitem(sys.modules, "litellm", SimpleNamespace(completion=lambda **kw: _response([_tool_call(tool, args)])))
+    with fts.cursor() as conn:
+        result = classifier_mod._run_tool_loop(cfg, conn, session_id=sid, event_daily_path="event-2026-01-01.md", context="fixture")
+    assert not result.committed
+    failures = [r for r in caplog.records if "write failed round=" in r.getMessage()]
+    assert [r.getMessage() for r in failures] == [f"classifier {sid}: write failed round=1 tool={tool} category={category}"]
+    assert failures[0].exc_info is None
+    assert all(value not in caplog.text for value in (marker,args["path"],args["content"],args["description"]))

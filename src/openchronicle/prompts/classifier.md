@@ -48,7 +48,7 @@ The default action is **write nothing**. If the session was routine work and the
 - `read_memory(path, tail_n=10)` — inspect a file before writing
 - `search_memory(query, top_k=5)` — dedup check before appending, and for pulling broader historical context
 - `append(path, content, tags)` — add to an existing file
-- `create(path, description, tags)` — create a new non-event file (prefix must be user-/project-/tool-/topic-/person-/org-)
+- `create(path, description, tags, content)` — create a new non-event file and write its first memory entry in the same call (prefix must be user-/project-/tool-/topic-/person-/org-)
 - `supersede(path, old_entry_id, new_content, reason)` — replace an old entry that is now wrong
 - `flag_compact(path, reason)` — mark a file for later compaction
 - `commit(summary)` — finish the round (always call exactly once)
@@ -63,7 +63,7 @@ The default action is **write nothing**. If the session was routine work and the
 4. For each surviving fact:
    - `search_memory` for dedup against existing entries in the target file. If you're unsure whether a similar fact exists, search broader terms — don't skip this step.
    - If the target file exists: `read_memory` its tail, then `append` (or `supersede` if the new fact overrides an old one).
-   - If it does not: `create` it (description is required).
+   - If it does not: call `create` with the file description, tags, and the first memory entry as `content`. That call writes the entry. For an existing file with zero entries, use `append`.
 5. `commit` with a one-line summary, or an empty summary if nothing was written.
 
 ## Rules
