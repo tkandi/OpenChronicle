@@ -133,6 +133,8 @@ The core idea is simple:
 
 ## Install
 
+Use fresh destinations for the CLI and app. See [installation and recovery safeguards](docs/release-safety.md) before working with an existing installation.
+
 Requires **macOS 13+** and **Xcode Command Line Tools** (`xcode-select --install`).
 
 ```bash

@@ -36,3 +36,5 @@ resources/mac-screen-capture
 # Ad-hoc logs / scratch
 *.log
 scratch/
+/artifacts/
+/tests/fixtures/privacy_chinese_360.json

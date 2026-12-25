@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 INSTALL_HOME="${OPENCHRONICLE_INSTALL_HOME:-$HOME/.openchronicle}"
+if [[ "${INSTALL_HOME}" != /* ]]; then
+  INSTALL_HOME="${PWD}/${INSTALL_HOME}"
+fi
 VENV_DIR="${INSTALL_HOME}/venv"
 PYTHON_SPEC="${OPENCHRONICLE_PYTHON:-3.12}"
 BIN_DIR_OVERRIDE=""
@@ -33,7 +36,7 @@ Usage: bash install.sh [options]
 
 Installs OpenChronicle into a dedicated virtualenv, compiles the macOS native
 helpers, creates an `openchronicle` shim, and optionally injects MCP config
-into detected clients.
+into detected clients. Requires a new install root and an unused shim path.
 
 Options:
   --python <version>       Python version to target when a managed runtime is needed
@@ -185,16 +188,35 @@ prepare_python_target() {
   PYTHON_TARGET="${PYTHON_SPEC}"
 }
 
+# Inspect the paths before starting any tool that may install software.
+require_fresh_install() {
+  local bin_dir="${BIN_DIR_OVERRIDE:-${HOME}/.local/bin}"
+  local shim="${bin_dir}/openchronicle"
+  if [[ -e "${INSTALL_HOME}" || -L "${INSTALL_HOME}" ]]; then
+    die "refusing to replace an existing install root. See docs/release-safety.md"
+  fi
+  if [[ -e "${shim}" || -L "${shim}" ]]; then
+    die "refusing to replace an existing CLI shim. See docs/release-safety.md"
+  fi
+  if [[ "${INSTALL_HOME}" != "${HOME}/.openchronicle" && "${INJECT_MODE}" != none ]]; then
+    die "use --no-client-config for an isolated installation"
+  fi
+}
+
 install_package() {
   local python_target="$1"
-  rm -rf "${VENV_DIR}"
-  mkdir -p "${INSTALL_HOME}"
+  mkdir -p "$(dirname "${INSTALL_HOME}")"
+  mkdir -m 700 "${INSTALL_HOME}" || die "could not reserve a new install root"
 
   log "creating virtualenv at ${VENV_DIR}"
   "${UV_BIN}" venv "${VENV_DIR}" --python "${python_target}" || die "failed to create virtualenv"
 
   log "installing OpenChronicle into the virtualenv"
-  "${UV_BIN}" pip install --python "${VENV_DIR}/bin/python" "${ROOT_DIR}" \
+  "${UV_BIN}" export --frozen --no-dev --no-emit-project --no-header --no-annotate \
+    --format requirements-txt --project "${ROOT_DIR}" \
+    | "${UV_BIN}" pip install --require-hashes --python "${VENV_DIR}/bin/python" -r - \
+    || die "failed to install the locked runtime dependencies"
+  "${UV_BIN}" pip install --no-deps --python "${VENV_DIR}/bin/python" "${ROOT_DIR}" \
     || die "failed to install OpenChronicle into ${VENV_DIR}"
 
   OPENCHRONICLE_BIN="${VENV_DIR}/bin/openchronicle"
@@ -283,11 +305,20 @@ choose_install_bin_dir() {
 install_shim() {
   INSTALL_BIN_DIR="$(choose_install_bin_dir)"
   local shim_path="${INSTALL_BIN_DIR}/openchronicle"
-  cat > "${shim_path}" <<EOF
-#!/usr/bin/env bash
-exec "${OPENCHRONICLE_BIN}" "\$@"
-EOF
-  chmod +x "${shim_path}"
+  local draft
+  draft="$(mktemp "${INSTALL_BIN_DIR}/.openchronicle.XXXXXXXX")"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'if [[ -z "${OPENCHRONICLE_ROOT:-}" ]]; then\n  export OPENCHRONICLE_ROOT=%q\nfi\n' "${INSTALL_HOME}"
+    printf 'exec %q "$@"\n' "${OPENCHRONICLE_BIN}"
+  } > "${draft}"
+  chmod 755 "${draft}"
+  # Linking the complete file fails if another installer won the race.
+  if [[ -e "${shim_path}" || -L "${shim_path}" ]] || ! ln -h "${draft}" "${shim_path}"; then
+    rm -f "${draft}"
+    die "refusing to replace an existing CLI shim"
+  fi
+  rm -f "${draft}"
   export PATH="${INSTALL_BIN_DIR}:${PATH}"
   log "installed openchronicle shim at ${shim_path}"
 }
@@ -400,6 +431,10 @@ EOF
 main() {
   parse_args "$@"
   require_repo_root
+  require_fresh_install
+  # Compilation resolves the overlay in the runtime directory. Bind every
+  # installer subprocess to this destination, including client verification.
+  export OPENCHRONICLE_ROOT="${INSTALL_HOME}"
   check_platform
   ensure_xcode_clt
   ensure_uv

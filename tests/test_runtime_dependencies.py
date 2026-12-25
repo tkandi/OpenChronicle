@@ -472,6 +472,10 @@ def test_sdist_excludes_generated_macos_artifacts_and_mach_o(tmp_path: Path) -> 
         shutil.copy2(Path("resources") / name, resources / name)
 
     sentinels = {
+        resources / "mac-ax-helper": b"\xfe\xed\xfa\xcfax-helper",
+        resources / "mac-ax-watcher": b"\xfe\xed\xfa\xcfax-watcher",
+        project / "artifacts" / "evaluation.json": b"{}",
+        package / "_bundled" / "mac-ax-helper": b"\xfe\xed\xfa\xcfax-helper",
         resources / "mac-window-list": b"\xfe\xed\xfa\xcewindow-list",
         resources / "mac-privacy-overlay": b"\xfe\xed\xfa\xcfprivacy-overlay",
         resources / "OpenChroniclePrivacyOverlay.app" / "Contents" / "MacOS"
@@ -500,6 +504,7 @@ def test_sdist_excludes_generated_macos_artifacts_and_mach_o(tmp_path: Path) -> 
         members = [member for member in archive.getmembers() if member.isfile()]
         names = {member.name.split("/", 1)[1] for member in members}
         assert {f"resources/{name}" for name in source_names} <= names
+        assert names.isdisjoint(path.relative_to(project).as_posix() for path in sentinels)
         assert not any(name in names for name in (
             "resources/mac-window-list",
             "resources/mac-privacy-overlay",

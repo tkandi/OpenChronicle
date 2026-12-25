@@ -10,7 +10,7 @@ openchronicle config
 
 ## `[models.*]` — LLM per stage
 
-Every LLM stage goes through [litellm](https://github.com/BerriAI/litellm), so anything litellm speaks will work: OpenAI, Anthropic, Azure, Bedrock, Gemini, Mistral, Ollama, DeepSeek, any OpenAI-compatible gateway…
+LLM stages use [LiteLLM](https://github.com/BerriAI/litellm) by default. A stage can opt in to the native llama.cpp adapter below.
 
 ```toml
 [models.default]
@@ -44,6 +44,41 @@ Stage → purpose:
 | `reducer` | on session end + daily safety net | Turns a session's timeline blocks into one event-daily entry with time-ranged sub_tasks. |
 | `classifier` | after each successful reducer run | Reads the just-written entry + context, extracts durable facts into user-/project-/tool-/topic-/person-/org- files via a tool-call loop. |
 | `compact` | after commits that flag files | Rewrites a fat file; rejects if >5% noun-phrase loss. |
+
+### Self-hosted llama.cpp over HTTPS
+
+```toml
+[models.default]
+model = "openai/your-server-model-alias"
+base_url = "https://your-llama-host/v1"
+api_key = ""
+api_key_env = ""
+llama_cpp = true
+max_tokens = 2048
+max_input_tokens = 16000
+```
+
+This adapter uses the server's `/props`, `/apply-template` and `/tokenize` endpoints before generation. `max_tokens` reserves output. The optional `max_input_tokens` caps input below the active slot size. Classifier calls also reserve room for tool history. Each stage can override the defaults. Clear both credential fields on a stage that inherits credentials for another provider.
+
+Inference through one llama.cpp endpoint is serialized across the daemon and CLI. The existing timeline cursor and session retries retain pending work. The compact tick verifies model proposals against local entry IDs, dates, bodies, tags and supersession links. It also merges locally verified exact duplicates that the model skips.
+
+### Generated text language
+
+In `[writer]`, `output_language = "default"` keeps the original five templates.
+Choose `output_language = "zh-CN"` to request Simplified Chinese for new narrative,
+summaries and memory descriptions. Preserve quotations, names, code, identifiers,
+tool keys, JSON fields, timestamps and protocol markers. Compaction retains the
+language of existing entries. This option guides model output and leaves history
+unchanged. Return to `"default"` to select the original templates.
+
+### Durable queue
+
+The local queue transport is selected by exact base URL match against
+`PA_OC_QUEUE_URL` (default `http://127.0.0.1:18747/v1`). Only loopback HTTP
+with an explicit port and the `/v1` path is supported. An empty setting disables
+queue selection. Queue requests carry a privacy revision and idempotency key.
+The queue health probe reads the model catalogue. Other URLs retain their usual
+transport. The service and its credentials are provisioned independently.
 
 ### Fully local with Ollama
 
@@ -81,8 +116,14 @@ Things to check before trusting a local setup:
 
 ## `[capture]`
 
+See [content privacy](content-privacy.md) for detector, console and recovery checks.
+
 ```toml
 [capture]
+content_privacy_enabled = false
+content_privacy_timeout_seconds = 30.0
+content_privacy_endpoint = ""        # empty selects the local detector socket
+content_privacy_retention_hours = 24 # encrypted pending queue; integer 1–720, independent of the caps
 event_driven = true                  # consume mac-ax-watcher events
 heartbeat_minutes = 10               # periodic capture even when nothing happens (0 disables entirely)
 debounce_seconds = 3.0               # AXValueChanged bursts collapse to one capture
@@ -122,6 +163,7 @@ Tuning notes:
 - **`debounce_seconds`.** Lower = more captures during typing; higher = fewer near-duplicates.
 - **`same_window_dedup_seconds`.** When the user types for a long time in the same document, this is the knob that decides how frequently you re-capture the same (bundle, window) pair. Focus changes always bypass this.
 - **`heartbeat_minutes`.** Periodic capture as a safety net. `0` disables it completely (watcher-only). Values `>0` are clamped to a 60s floor.
+- **`content_privacy_retention_hours`.** Pending encrypted captures default to 24 hours; configure 168 for a week of offline tolerance. The independent 5,000-record / 128 MiB caps still apply. Status reports the oldest capture, next expiry, records due within six hours, and recorded loss ranges. Status reads do not expire records; the capture/replay/health workers do. Historical loss counters without recorded ranges remain explicitly unknown.
 - **`buffer_retention_hours`.** Whole-JSON deletion cutoff. Default 7 days lets `read_recent_capture` reach back that far — shrink to a few hours if you only care about the current work session, bump if you want longer recall.
 - **`screenshot_retention_hours`.** After this many hours screenshot payload fields are stripped (rest of the JSON stays). Screenshots aren't used by timeline / reducer / classifier today — setting this ≪ `buffer_retention_hours` is what makes long retention cheap. `0` or very large values keep screenshots for the full window.
 - **`screenshot_monitor`.** `primary` keeps the legacy single-monitor `screenshot` field. `all` stores one `screenshot` image for the full virtual desktop across all monitors. `separate` stores one image per physical monitor in `screenshots[]` and also keeps the first image in `screenshot` for compatibility.
@@ -214,6 +256,12 @@ interval_minutes = 30           # durable-fact extraction cadence inside active 
 While a session is active, the classifier wakes up every `interval_minutes` and extracts durable facts from event-daily entries written since its last pass. The terminal reduce (at session end) runs one more classifier pass over whatever trailing window the tick didn't reach, so nothing is lost between the final tick and the session close. Each pass advances the session's `classified_end` bookmark so entries are never double-classified.
 
 Values `< 5` are clamped to 5 to keep LLM cost bounded. Pair with `[session] flush_minutes`: the reducer flushes at a higher frequency than the classifier, so a classifier tick always has fresh entries to look at.
+
+For a text-only DeepSeek V4.1 deployment with thinking disabled, set
+`max_input_tokens` to the served context window minus the reserved output and
+safety margin. Set `tokenizer_dir` to the local directory containing that
+deployment's `tokenizer.json` and `deepseek_v41_encoding.py`. Each classifier
+request then gets a full input check, bounded lookups, and reserved closing rounds.
 
 ## `[writer]`
 

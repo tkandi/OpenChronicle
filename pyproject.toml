@@ -20,6 +20,8 @@ classifiers = [
 dependencies = [
     "cryptography>=44",
     "typer>=0.12",
+    "starlette>=1,<2",
+    "tokenizers>=0.22,<1",
     "rich>=13.7",
     "litellm>=1.52",
     # LiteLLM's tool-call response path imports proxy helpers even when its
@@ -46,6 +48,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/openchronicle"]
+exclude = [
+    "/src/openchronicle/_bundled",
+    "**/*.sqlite*", "**/*.log", "**/.env*", "**/__pycache__", "**/*.pyc",
+]
 
 [tool.hatch.build.targets.wheel.force-include]
 "resources/mac-ax-helper.swift" = "openchronicle/_bundled/mac-ax-helper.swift"
@@ -65,7 +71,23 @@ packages = ["src/openchronicle"]
 "resources/build-mac-screen-capture.sh" = "openchronicle/_bundled/build-mac-screen-capture.sh"
 
 [tool.hatch.build.targets.sdist]
+only-include = [
+    "src/openchronicle", "resources", "macos/OpenChronicleApp", "scripts", "tests",
+    "pyproject.toml", "uv.lock", "install.sh", "LICENSE", "README.md",
+    "docs/content-privacy.md", "docs/config.md", "docs/release-safety.md",
+]
 exclude = [
+    "/resources/mac-ax-helper",
+    "/resources/mac-ax-watcher",
+    "/src/openchronicle/_bundled",
+    "**/__pycache__",
+    "**/.DS_Store",
+    "**/*.pyc",
+    "**/*.log",
+    "**/.env*",
+    "**/*.sqlite*",
+    "**/.swiftpm",
+    "**/artifacts",
     "/.build",
     "/macos/OpenChronicleApp/.build",
     "/resources/mac-window-list",
