@@ -8,10 +8,43 @@ restart and the daily 23:55 safety-net can pick up unfinished work).
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
+import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
+
+from .. import paths
+
+_HELD_LOCKS = threading.local()
+CLASSIFICATION_PENDING = "classification pending"
+
+
+@contextmanager
+def processing_lock(session_id: str):
+    """Serialize one session across threads/processes; nested calls are safe."""
+    folder = paths.runtime_dir()
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = folder / ("session-" + hashlib.sha256(session_id.encode()).hexdigest()[:32] + ".lock")
+    held = getattr(_HELD_LOCKS, "paths", set())
+    _HELD_LOCKS.paths = held
+    if target in held:
+        yield
+        return
+    fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        held.add(target)
+        try:
+            yield
+        finally:
+            held.remove(target)
+    finally:
+        os.close(fd)
 
 SessionStatus = Literal["active", "ended", "reduced", "failed"]
 
@@ -100,9 +133,11 @@ def mark_ended(conn: sqlite3.Connection, session_id: str, end_time: datetime) ->
 
 
 def mark_reduced(conn: sqlite3.Connection, session_id: str) -> None:
+    from datetime import timedelta
+    now = datetime.now().astimezone()
     conn.execute(
-        "UPDATE sessions SET status='reduced', updated_at=? WHERE id=?",
-        (datetime.now().astimezone().isoformat(), session_id),
+        "UPDATE sessions SET status='reduced', updated_at=?, last_error=?, next_retry_at=? WHERE id=?",
+        (now.isoformat(), CLASSIFICATION_PENDING, (now + timedelta(minutes=5)).isoformat(), session_id),
     )
 
 
@@ -170,13 +205,33 @@ def set_classified_end(
     conn: sqlite3.Connection, session_id: str, classified_end: datetime,
 ) -> None:
     conn.execute(
-        "UPDATE sessions SET classified_end=?, updated_at=? WHERE id=?",
+        "UPDATE sessions SET classified_end=?, updated_at=?, "
+        "next_retry_at=CASE WHEN last_error='classification pending' THEN NULL ELSE next_retry_at END, "
+        "last_error=CASE WHEN last_error='classification pending' THEN '' ELSE last_error END WHERE id=?",
         (
             classified_end.isoformat(),
             datetime.now().astimezone().isoformat(),
             session_id,
         ),
     )
+
+
+def mark_classification_pending(conn: sqlite3.Connection, session_id: str, *, next_retry_at: datetime):
+    conn.execute("UPDATE sessions SET next_retry_at=?, last_error=?, updated_at=? WHERE id=? AND status='reduced'",
+                 (next_retry_at.isoformat(), CLASSIFICATION_PENDING, datetime.now().astimezone().isoformat(), session_id))
+
+
+def next_retry_work(conn: sqlite3.Connection, *, now: datetime) -> SessionRow | None:
+    from datetime import timedelta
+    row = conn.execute(
+        "SELECT * FROM sessions WHERE end_time IS NOT NULL AND ("
+        "(status='failed' AND (next_retry_at IS NULL OR next_retry_at<=?)) OR "
+        "(status='reduced' AND last_error=? AND next_retry_at<=?) OR "
+        "(status='ended' AND updated_at<=?)) "
+        "ORDER BY coalesce(next_retry_at,updated_at),start_time LIMIT 1",
+        (now.isoformat(), CLASSIFICATION_PENDING, now.isoformat(), (now-timedelta(minutes=2)).isoformat()),
+    ).fetchone()
+    return _to_row(row) if row else None
 
 
 def list_active(conn: sqlite3.Connection) -> list[SessionRow]:

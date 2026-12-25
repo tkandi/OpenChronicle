@@ -6,7 +6,7 @@ from datetime import datetime
 import pytest
 
 from openchronicle import content_privacy as privacy
-from openchronicle import privacy_boundaries
+from openchronicle import privacy_boundaries, privacy_pending
 from openchronicle import privacy_scope as scope
 from openchronicle.config import CaptureConfig, Config
 from openchronicle.store import files
@@ -225,6 +225,36 @@ def test_boundary_reviews_share_the_original_request_time_budget(boundary, monke
     monkeypatch.setattr(privacy, "_rpc", slow_primary)
     with pytest.raises(privacy.PrivacyBlocked, match="inspection_timeout"):
         privacy._detect(NAME+"的研究方向", 30, cfg)
+
+
+def test_encrypted_queue_does_not_ack_until_remainder_inspection_succeeds(boundary, monkeypatch, ac_root):
+    cfg, _ = boundary
+    original = NAME+"的研究方向和同事"+UNKNOWN
+    privacy._alias("private_person", original)
+    privacy_pending.stage({"timestamp": datetime.now().astimezone().isoformat(), "visible_text": original,
+                           "trigger": {"bundle_id": "synthetic.app", "event_type": "focus"}}, cfg)
+    written = []
+    def inspect(request, *args, **kwargs):
+        if request["op"] == "health":
+            return {"ok": True}
+        assert NAME not in request["text"]
+        raise privacy.PrivacyBlocked("detector_unavailable")
+    monkeypatch.setattr(privacy, "_rpc", inspect)
+    assert privacy_pending.drain(cfg, lambda row: written.append(row)) == []
+    assert not written and privacy_pending.stats()["count"] == 1
+    privacy_pending._RETRY_AT.pop(str(ac_root), None)
+    def ready(request, *args, **kwargs):
+        if request["op"] == "health":
+            return {"ok": True}
+        text = request["text"]
+        start = text.index(UNKNOWN)
+        return {"sha256": hashlib.sha256(text.encode()).hexdigest(), "spans": [
+            {"start": start, "end": start+len(UNKNOWN), "label": "private_person"}]}
+    monkeypatch.setattr(privacy, "_rpc", ready)
+    privacy_pending.drain(cfg, lambda row: written.append(row))
+    assert privacy_pending.stats()["count"] == 0 and len(written) == 1
+    assert NAME not in written[0]["visible_text"] and UNKNOWN not in written[0]["visible_text"]
+    assert "的研究方向和同事" in written[0]["visible_text"]
 
 
 @pytest.mark.parametrize("value", [UNKNOWN+"及其", NAME[:3]+"及其"])

@@ -52,6 +52,8 @@ class ModelConfig:
 class CaptureConfig:
     content_privacy_enabled: bool = field(default=False, kw_only=True)
     content_privacy_timeout_seconds: float = field(default=30.0, kw_only=True)
+    content_privacy_endpoint: str = field(default="", kw_only=True)
+    content_privacy_retention_hours: int = field(default=24, kw_only=True)
     privacy_indicator_style: str = "pill"
     privacy_indicator_placement: str = field(default="bottom-left-flush", kw_only=True)
     privacy_reason_display: str = "hybrid"
@@ -98,6 +100,9 @@ class CaptureConfig:
     deny_text_patterns: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if (type(self.content_privacy_retention_hours) is not int
+                or not 1 <= self.content_privacy_retention_hours <= 720):
+            raise ValueError("content_privacy_retention_hours must be an integer from 1 to 720")
         indicator_style = str(self.privacy_indicator_style or "pill").strip().lower()
         self.privacy_indicator_style = (
             indicator_style
@@ -337,6 +342,7 @@ buffer_max_mb = 2000                   # hard ceiling; oldest absorbed files evi
 include_screenshot = true
 content_privacy_enabled = false # local model required; omits uninspected screenshots
 content_privacy_timeout_seconds = 30.0
+content_privacy_retention_hours = 24 # encrypted pending queue; 1–720 hours
 screenshot_monitor = "primary"          # "primary" (legacy single monitor), "all" (one virtual desktop image), or "separate" (screenshots[] per monitor)
 screenshot_privacy_mode = "skip-monitor" # off, skip-monitor, mask-window, or exclude-window
 screenshot_privacy_fail_closed = true    # if window/display inventory fails, abort the capture tick

@@ -46,6 +46,8 @@ PRIVACY_PATHS = {f"capture.{field}" for field in PRIVACY_FIELDS}
 EDITABLE_PATHS = {
     "capture.content_privacy_enabled",
     "capture.content_privacy_timeout_seconds",
+    "capture.content_privacy_endpoint",
+    "capture.content_privacy_retention_hours",
     "models.default.model",
     "models.default.base_url",
     "models.default.api_key_env",
@@ -174,7 +176,10 @@ def validate_mapping(raw: dict[str, Any]) -> None:
     for key in ("event_driven", "include_screenshot", "screenshot_privacy_fail_closed", "content_privacy_enabled"):
         _require_type(capture, key, bool, f"capture.{key}")
     _require_type(capture, "content_privacy_timeout_seconds", (int, float), "capture.content_privacy_timeout_seconds")
+    _require_type(capture, "content_privacy_endpoint", str, "capture.content_privacy_endpoint")
     _require_range(capture, "content_privacy_timeout_seconds", "capture.content_privacy_timeout_seconds", minimum=1, maximum=300)
+    _require_type(capture, "content_privacy_retention_hours", int, "capture.content_privacy_retention_hours")
+    _require_range(capture, "content_privacy_retention_hours", "capture.content_privacy_retention_hours", minimum=1, maximum=720)
     for key in (
         "heartbeat_minutes",
         "interval_minutes",

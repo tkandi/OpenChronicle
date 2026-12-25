@@ -128,6 +128,8 @@ async def _run(cfg: Config, *, capture_only: bool = False) -> None:
             )
         )
         if not capture_only:
+            if cfg.reducer.enabled:
+                tasks.append(asyncio.create_task(session_tick.run_retry_tick(cfg), name="session-retry"))
             tasks.append(
                 asyncio.create_task(timeline_tick.run_forever(cfg), name="timeline")
             )

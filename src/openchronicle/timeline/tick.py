@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 
+from .. import content_privacy, privacy_pending
 from ..capture import scheduler as capture_scheduler
 from ..config import Config
 from ..logger import get
@@ -29,6 +30,10 @@ def _now() -> datetime:
 
 
 def _run_once(cfg: Config) -> int:
+    recovery_floor = None
+    if content_privacy.enabled(cfg):
+        recovery_floor = privacy_pending.stats().get("recovery_floor")
+        privacy_pending.drain(cfg, capture_scheduler._write_capture)
     window_minutes = cfg.timeline.window_minutes
     lookback_minutes = cfg.timeline.cold_lookback_minutes
     now = _now()
@@ -44,6 +49,9 @@ def _run_once(cfg: Config) -> int:
         cursor = store.floor_to_window(latest_end, window_minutes)
         if cursor < latest_end:
             cursor = latest_end
+        if recovery_floor is not None:
+            recovered = datetime.fromtimestamp(recovery_floor, tz=now.tzinfo)
+            cursor = min(cursor, store.floor_to_window(recovered, window_minutes))
 
         step = timedelta(minutes=window_minutes)
         produced = 0
@@ -56,6 +64,8 @@ def _run_once(cfg: Config) -> int:
             if block is not None:
                 produced += 1
             cursor = window_end
+        if content_privacy.enabled(cfg):
+            privacy_pending.finish_recovery(cursor)
         return produced
 
 

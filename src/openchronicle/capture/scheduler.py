@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import queue
 import threading
 import time
@@ -318,6 +319,9 @@ def _build_capture(
         return None
 
     from .. import content_privacy
+    if content_privacy.enabled(cfg):
+        from .. import privacy_pending
+        return privacy_pending.stage(out, cfg)
     out = content_privacy.sanitize_capture(out, cfg)
 
     if cfg.include_screenshot and not cfg.content_privacy_enabled:
@@ -417,7 +421,16 @@ def _write_capture(out: dict[str, Any]) -> Path:
     out = content_privacy.sanitize_capture(out, None)
     ts = out["timestamp"]
     path = paths.capture_buffer_dir() / f"{_safe_filename(ts)}.json"
-    path.write_text(json.dumps(out, ensure_ascii=False))
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            stream.write(json.dumps(out, ensure_ascii=False))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     _index_capture(path.stem, out)
     meta = out.get("window_meta") or {}
     logger.info(
@@ -496,6 +509,10 @@ def capture_once(
     CLI ``capture-once`` smoke test still produces a fresh file on demand.
     """
     out = _build_capture(cfg, provider, trigger)
+    from .. import privacy_pending
+    if isinstance(out, privacy_pending.QueuedCapture):
+        written = privacy_pending.drain(cfg, _write_capture)
+        return next((p for p in written if p.stem == _safe_filename(out.timestamp)), None)
     if out is None:
         return None
     return _write_capture(out)
@@ -539,6 +556,8 @@ class _CaptureRunner:
         self._protection_monitor = protection_monitor
         self._lock = threading.Lock()
         self._last_fingerprint: str | None = None
+        self._last_pending_id: str | None = None
+        self._last_capture_path: Path | None = None
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._MAX_PENDING)
         self._worker: threading.Thread | None = None
 
@@ -564,15 +583,27 @@ class _CaptureRunner:
 
     def _worker_loop(self) -> None:
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=15)
+            except queue.Empty:
+                self._replay_pending()
+                continue
             if item is self._SENTINEL:
                 return
             self.run(item)
+
+    def _replay_pending(self) -> None:
+        from .. import privacy_pending
+        try:
+            privacy_pending.drain(self._cfg, _write_capture)
+        except Exception:
+            logger.warning("capture privacy queue temporarily unavailable")
 
     def run(self, trigger: dict[str, Any] | None) -> None:
         # Serialize so two near-simultaneous triggers don't double-capture.
         with self._lock:
             try:
+                self._replay_pending()
                 out = _build_capture(
                     self._cfg,
                     self._provider,
@@ -580,6 +611,23 @@ class _CaptureRunner:
                     protection_monitor=self._protection_monitor,
                 )
                 if out is None:
+                    return
+                from .. import privacy_pending
+                if isinstance(out, privacy_pending.QueuedCapture):
+                    has_previous = (
+                        privacy_pending.contains(self._last_pending_id)
+                        or (self._last_capture_path is not None and self._last_capture_path.exists())
+                    )
+                    if out.fingerprint == self._last_fingerprint and has_previous:
+                        if out.id != self._last_pending_id:
+                            privacy_pending.discard(out.id)
+                        return
+                    self._last_fingerprint = out.fingerprint
+                    self._last_pending_id = out.id
+                    self._last_capture_path = paths.capture_buffer_dir() / f"{_safe_filename(out.timestamp)}.json"
+                    if self._pre_capture_hook is not None and trigger is not None:
+                        self._pre_capture_hook(out.trigger)
+                    self._replay_pending()
                     return
                 fingerprint = _content_fingerprint(out)
                 if fingerprint == self._last_fingerprint:
@@ -738,9 +786,20 @@ def cleanup_buffer(
         if screenshot_retention_hours and screenshot_retention_hours > 0
         else None
     )
-    absorbed_before = (
-        _safe_filename(processed_before_ts) if processed_before_ts is not None else None
-    )
+    absorbed_before = (datetime.fromisoformat(processed_before_ts).timestamp()
+                       if processed_before_ts is not None else None)
+    from .. import privacy_pending
+    queue_state = privacy_pending.stats()
+    barriers = [queue_state.get(k) for k in ("oldest", "recovery_floor")]
+    for stamp in (x for x in barriers if x is not None):
+        absorbed_before = min(absorbed_before, stamp) if absorbed_before is not None else stamp
+
+    def was_absorbed(path: Path) -> bool:
+        if absorbed_before is None:
+            return True
+        from ..timeline.aggregator import _stem_to_dt
+        captured = _stem_to_dt(path.stem)
+        return captured is not None and captured.timestamp() < absorbed_before
 
     deleted = stripped = evicted = 0
     surviving: list[tuple[float, Path, int]] = []  # (mtime, path, size_after_pass)
@@ -749,7 +808,7 @@ def cleanup_buffer(
     for p in sorted(buf.iterdir()):
         if not p.is_file() or p.suffix != ".json":
             continue
-        is_absorbed = absorbed_before is None or p.stem < absorbed_before
+        is_absorbed = was_absorbed(p)
         try:
             st = p.stat()
         except OSError:
@@ -784,7 +843,7 @@ def cleanup_buffer(
             for _mtime, path, size in surviving:
                 if total <= limit:
                     break
-                if absorbed_before is not None and path.stem >= absorbed_before:
+                if not was_absorbed(path):
                     continue  # don't evict un-absorbed captures
                 try:
                     path.unlink()

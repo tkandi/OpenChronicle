@@ -1,6 +1,6 @@
 """Async daemon wiring for the session/reducer pipeline.
 
-Three asyncio tasks live here:
+Daemon tasks and their recovery helpers live here:
 
   * ``run_check_cuts`` — calls ``SessionManager.check_cuts`` every
     ``session.tick_seconds`` so idle gaps / soft cuts fire even when
@@ -9,6 +9,8 @@ Three asyncio tasks live here:
     ``reducer.daily_tick_hour/minute``), force-ends the currently open
     session, retries any ``failed`` sessions, and covers the edge case
     where the process was offline across midnight.
+  * ``run_retry_tick`` — one due summary/classification job per minute,
+    including interrupted ended sessions and persisted classification work.
   * ``build_manager`` — factory that wires ``on_session_end`` to
     persist a ``sessions`` row and spawn the S2 reducer thread.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta
 
+from .. import content_privacy
 from ..config import Config
 from ..logger import get
 from ..store import fts
@@ -27,6 +30,89 @@ from . import store as session_store
 from .manager import SessionManager
 
 logger = get("openchronicle.session")
+
+
+def classify_reduced(cfg: Config, result: session_reducer.ReduceResult) -> None:
+    """Resume terminal classification, including a failed prior classifier."""
+    if (not result.is_final or not (result.written or result.succeeded)
+            or result.start_time is None or result.end_time is None):
+        return
+    with session_store.processing_lock(result.session_id):
+        with fts.cursor() as conn:
+            row = session_store.get_by_id(conn, result.session_id)
+        if (row and row.classified_end and row.classified_end >= result.end_time
+                and not result.written and row.last_error != session_store.CLASSIFICATION_PENDING):
+            return
+        try:
+            classified = classifier_mod.classify_after_reduce(
+                cfg, session_id=result.session_id,
+                event_daily_path=result.path or f"event-{result.start_time:%Y-%m-%d}.md",
+                just_written_entry_id=result.entry_id,
+                session_start=result.start_time, session_end=result.end_time,
+                window_start=row.classified_end if row else None,
+            )
+            if classified.committed or classified.skipped_reason == "no session entries in window":
+                with fts.cursor() as conn:
+                    session_store.set_classified_end(
+                        conn, result.session_id, max(row.classified_end if row and row.classified_end else result.end_time, result.end_time),
+                    )
+                logger.info("terminal classification completed: entries=%d", len(classified.written_ids))
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("terminal classifier failed (%s)", type(exc).__name__)
+        with fts.cursor() as conn:
+            session_store.mark_classification_pending(
+                conn, result.session_id, next_retry_at=datetime.now().astimezone() + timedelta(minutes=5),
+            )
+
+
+def retry_once(cfg: Config) -> int:
+    """One bounded due job; no backlog-sized burst of cloud/GPU requests."""
+    if not cfg.reducer.enabled:
+        return 0
+    if content_privacy.enabled(cfg):
+        try:
+            content_privacy._rpc({"op": "health"}, 2, cfg)
+        except content_privacy.PrivacyBlocked:
+            return 0
+    with fts.cursor() as conn:
+        row = session_store.next_retry_work(conn, now=datetime.now().astimezone())
+    if row is None:
+        return 0
+    with session_store.processing_lock(row.id):
+        with fts.cursor() as conn:
+            fresh = session_store.get_by_id(conn, row.id)
+        if fresh is None or (fresh.status == "reduced" and fresh.last_error != session_store.CLASSIFICATION_PENDING):
+            return 0
+        if fresh.next_retry_at and fresh.next_retry_at > datetime.now().astimezone():
+            return 0
+        row = fresh
+        if row.status == "reduced":
+            result = session_reducer.ReduceResult(
+                session_id=row.id, succeeded=True, written=False,
+                start_time=row.start_time, end_time=row.end_time,
+            )
+        else:
+            result = session_reducer.reduce_session(
+                cfg, session_id=row.id, start_time=row.start_time, end_time=row.end_time,
+            )
+        classify_reduced(cfg, result)
+    return 1
+
+
+async def run_retry_tick(cfg: Config) -> None:
+    """Check due summary/classification work every minute, one item per pass."""
+    logger.info("session retry loop started (every 60s, one job per pass)")
+    while True:
+        await asyncio.sleep(60)
+        try:
+            count = await asyncio.to_thread(retry_once, cfg)
+            if count:
+                logger.info("session retry pass completed: jobs=%d", count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session retry pass failed (%s)", type(exc).__name__)
 
 
 def build_manager(cfg: Config) -> SessionManager:
@@ -68,54 +154,7 @@ def build_manager(cfg: Config) -> SessionManager:
         )
 
     def _after_reduce(result: session_reducer.ReduceResult) -> None:
-        """Terminal reducer succeeded → classify any window the 30-min tick missed."""
-        if not result.written or not result.entry_id or not result.path:
-            return
-        if not result.is_final:
-            # Incremental flushes are handled by run_classifier_tick on its
-            # own cadence — the reducer callback only fires the terminal
-            # catch-up for any trailing window the tick hadn't reached yet.
-            return
-        window_start: datetime | None = None
-        if result.end_time is not None:
-            with fts.cursor() as conn:
-                row = session_store.get_by_id(conn, result.session_id)
-                if row and row.classified_end:
-                    window_start = row.classified_end
-        try:
-            classify = classifier_mod.classify_after_reduce(
-                cfg,
-                session_id=result.session_id,
-                event_daily_path=result.path,
-                just_written_entry_id=result.entry_id,
-                session_start=result.start_time,
-                session_end=result.end_time,
-                window_start=window_start,
-            )
-            if classify.committed and classify.written_ids:
-                logger.info(
-                    "classifier %s: wrote %d entries into %s",
-                    result.session_id,
-                    len(classify.written_ids),
-                    ", ".join(classify.created_paths) or "existing files",
-                )
-            elif classify.skipped_reason:
-                logger.info(
-                    "classifier %s: skipped (%s)", result.session_id, classify.skipped_reason
-                )
-            else:
-                logger.info(
-                    "classifier %s: committed with no writes", result.session_id
-                )
-            if classify.committed and result.end_time is not None:
-                with fts.cursor() as conn:
-                    session_store.set_classified_end(
-                        conn, result.session_id, result.end_time,
-                    )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "classifier %s: crashed: %s", result.session_id, exc, exc_info=True
-            )
+        classify_reduced(cfg, result)
 
     return SessionManager(
         gap_minutes=cfg.session.gap_minutes,
@@ -266,7 +305,9 @@ async def run_daily_safety_net(cfg: Config, manager: SessionManager) -> None:
                 # Give the just-force-ended session's async reducer thread a
                 # chance to finish before the catch-up pass would re-process it.
                 await asyncio.sleep(2)
-                await asyncio.to_thread(session_reducer.reduce_all_pending, cfg)
+                results = await asyncio.to_thread(session_reducer.reduce_all_pending, cfg)
+                for result in results:
+                    await asyncio.to_thread(classify_reduced, cfg, result)
             # Truncate the WAL sidecar after the heavy daily writes settle —
             # auto-checkpoint resets the WAL pointer but never shrinks the
             # file, so without this the sidecar drifts unbounded.

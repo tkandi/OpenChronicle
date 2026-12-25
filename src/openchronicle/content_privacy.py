@@ -20,6 +20,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ MAX_WIRE_BYTES = 2_000_000
 ALIAS_RE = re.compile(r"\[(?:ACCOUNT_NUMBER|PRIVATE_ADDRESS|PRIVATE_EMAIL|PRIVATE_PERSON|PRIVATE_PHONE|PRIVATE_URL|PRIVATE_DATE)_[0-9a-f]{20}\]")
 PLACEHOLDER_RE = re.compile(ALIAS_RE.pattern + r"|\[SECRET\]")
 _VAULT_LOCK = threading.RLock()
+_REMOTE_DETECT_LOCK = threading.Lock()
 _SYSTEM_TIME = re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ][0-9:.+Z-]+)?|\d{2}:\d{2}(?::\d{2})?")
 _TIME_KEYS = {"timestamp", "created", "updated", "time", "start_time", "end_time"}
 _SECRET_NAME = r"(?:(?:[A-Za-z][A-Za-z0-9]{0,63}[_ .-]){0,4}(?:password|passwd|pwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|secret|token|authorization|session[_ -]?(?:id|token)|private[_ -]?key|recovery[_ -]?code|cvv|pin|cookie)|密码|密钥|令牌|恢复码|验证码)"
@@ -86,8 +88,105 @@ def _timeout(cfg: Any = None) -> float:
     return float(value)
 
 
+def remote_token_path() -> Path:
+    return paths.root() / "private" / "content-privacy" / "remote-token"
+
+
+def _remote_rpc(endpoint: str, payload: dict, timeout: float) -> dict:
+    """Authenticated tailnet HTTPS, without proxy inheritance or redirects."""
+    from urllib.parse import urlsplit
+
+    import httpx
+    url = urlsplit(endpoint)
+    if (url.scheme != "https" or not url.hostname or not url.hostname.endswith(".ts.net")
+            or url.username or url.password or url.query or url.fragment
+            or url.path != "/v1/inspect" or url.port not in (None, 443, 8443)):
+        raise PrivacyBlocked("invalid_configuration")
+    key_file = remote_token_path()
+    info = key_file.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PrivacyBlocked("invalid_configuration")
+    token = key_file.read_text().strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token):
+        raise PrivacyBlocked("invalid_configuration")
+    raw = json.dumps(payload, ensure_ascii=False).encode()
+    if len(raw) > MAX_WIRE_BYTES:
+        raise PrivacyBlocked("payload_too_large")
+    with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
+        if payload.get("op") == "detect":
+            return _serialized_remote_detection(
+                lambda remaining: _remote_reply(client, endpoint, raw, token, remaining),
+                timeout,
+            )
+        return _remote_reply(client, endpoint, raw, token, timeout)
+
+
+def _serialized_remote_detection(
+    request: Callable[[float], dict], timeout: float,
+) -> dict:
+    """Queue concurrent local callers before the ITX worker's single GPU slot."""
+    import httpx
+
+    deadline = time.monotonic() + timeout
+    delays = iter((0.25, 0.75, 1.5))
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not _REMOTE_DETECT_LOCK.acquire(timeout=remaining):
+            raise PrivacyBlocked("inspection_timeout")
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PrivacyBlocked("inspection_timeout")
+            return request(remaining)
+        except httpx.TimeoutException:
+            raise PrivacyBlocked("inspection_timeout") from None
+        except PrivacyBlocked as exc:
+            delay = next(delays, None)
+            if (exc.code not in {"detector_busy", "inspection_timeout"}
+                    or delay is None or time.monotonic() + delay >= deadline):
+                raise
+        finally:
+            _REMOTE_DETECT_LOCK.release()
+        # A cold long request can reuse the server's inspected chunks on retry.
+        # Release the slot during backoff so other local calls can proceed.
+        time.sleep(delay)
+
+
+def _remote_reply(client, endpoint: str, raw: bytes, token: str, timeout: float) -> dict:
+    with client.stream("POST", endpoint, content=raw, timeout=timeout,
+                       headers={"Authorization": "Bearer " + token,
+                                "Content-Type": "application/json"}) as response:
+        if response.status_code != 200:
+            raise PrivacyBlocked("detector_unavailable")
+        reply = bytearray()
+        for chunk in response.iter_bytes():
+            reply.extend(chunk)
+            if len(reply) > MAX_WIRE_BYTES:
+                raise PrivacyBlocked("invalid_response")
+    result = json.loads(reply)
+    if (not isinstance(result, dict)
+            or result.get("model") != "openai/privacy-filter"
+            or result.get("revision") != MODEL_REVISION
+            or result.get("protocol") != WIRE_PROTOCOL
+            or result.get("offset_unit") != "unicode_codepoint"):
+        raise PrivacyBlocked("invalid_response")
+    if result.get("ok") is not True:
+        if result.get("ok") is False and result.get("error") in {"detector_busy", "inspection_timeout", "inspection_failed"}:
+            raise PrivacyBlocked(result["error"])
+        raise PrivacyBlocked("invalid_response")
+    return result
+
+
 def _rpc(payload: dict, timeout: float, cfg: Any = None) -> dict:
     try:
+        if cfg is None:
+            from .config import load
+            cfg = load()
+        endpoint = getattr(getattr(cfg, "capture", cfg), "content_privacy_endpoint", "")
+        if not isinstance(endpoint, str):
+            raise PrivacyBlocked("invalid_configuration")
+        if endpoint:
+            return _remote_rpc(endpoint, payload, timeout)
         target = socket_path()
         info = target.lstat()
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -118,10 +217,21 @@ def _rpc(payload: dict, timeout: float, cfg: Any = None) -> dict:
 def status(cfg: Any = None) -> dict:
     if not enabled(cfg):
         return {"enabled": False, "state": "disabled"}
+    from . import privacy_pending
     try:
-        result = _rpc({"op": "health"}, min(2.0, _timeout(cfg)))
+        pending = privacy_pending.stats(cfg)
+    except Exception:
+        return {"enabled": True, "state": "blocked", "reason": "vault_unavailable"}
+    try:
+        result = _rpc({"op": "health"}, min(2.0, _timeout(cfg)), cfg)
         info = {"enabled": True, "state": "ready", "policy": POLICY_VERSION,
                 **{k: result[k] for k in ("model", "revision", "device") if k in result}}
+        info["pending"] = pending
+        if isinstance(result.get("metrics"), dict):
+            info["detector_metrics"] = {
+                k: v for k, v in result["metrics"].items()
+                if k in {"requests", "cache_hits", "busy", "timeouts", "failures"} and type(v) is int
+            }
         try:
             raw = (paths.runtime_dir() / "content-privacy-status.json").read_text()
             latest = json.loads(raw) if len(raw) < 1024 else {}
@@ -132,7 +242,8 @@ def status(cfg: Any = None) -> dict:
             pass
         return info
     except PrivacyBlocked as exc:
-        return {"enabled": True, "state": "blocked", "reason": exc.code}
+        return {"enabled": True, "state": "blocked", "reason": exc.code,
+                "pending": pending}
 
 
 def _record_state(state: str, count: int = 0) -> None:

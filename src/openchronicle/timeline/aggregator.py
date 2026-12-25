@@ -57,13 +57,23 @@ def _stem_to_dt(stem: str) -> datetime | None:
         date_part = stem[:10]
         time_part = stem[11:19].replace("-", ":")
         offset = stem[19:]
+        fraction = ""
+        if offset.startswith("."):
+            import re
+            match = re.match(r"\.\d+", offset)
+            if match is None:
+                return None
+            fraction = match[0]
+            offset = offset[len(fraction):]
         if offset.startswith("p"):
             tz = "+" + offset[1:].replace("-", ":")
-        elif offset.startswith("m"):
+        elif offset.startswith(("m", "-")):
             tz = "-" + offset[1:].replace("-", ":")
+        elif offset == "Z":
+            tz = "+00:00"
         else:
-            tz = ""
-        iso = f"{date_part}T{time_part}{tz}"
+            return None
+        iso = f"{date_part}T{time_part}{fraction}{tz}"
         return datetime.fromisoformat(iso)
     except (ValueError, IndexError):
         return None
@@ -202,6 +212,9 @@ def produce_block_for_window(
     end: datetime,
 ) -> store.TimelineBlock | None:
     """Build one block. Returns ``None`` if the window is empty or already done."""
+    if content_privacy.enabled(cfg):
+        from .. import privacy_pending
+        privacy_pending.assert_ready_before(end)
     if store.has_window(conn, start, end):
         logger.debug(
             "timeline: window %s → %s already has a block", start.isoformat(), end.isoformat()
@@ -265,6 +278,8 @@ def produce_block_for_window(
         apps_used=apps_used,
         capture_count=capture_count,
     )
+    if content_privacy.enabled(cfg):
+        privacy_pending.assert_ready_before(end)
     store.insert(conn, block)
     logger.info(
         "timeline: stored block %s — %s → %s (%d entries, %d captures, apps=%s)",

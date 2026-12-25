@@ -13,6 +13,7 @@ import pytest
 
 from openchronicle import content_privacy as privacy
 from openchronicle import paths
+from openchronicle import privacy_pending as pending
 from openchronicle.capture import scheduler
 from openchronicle.config import CaptureConfig, Config
 from openchronicle.mcp import server as mcp_server
@@ -182,6 +183,22 @@ def test_credentials_and_known_formats_are_fully_masked_before_transport(privacy
             assert positions <= secret_positions
 
 
+def test_cached_detection_is_available_while_gpu_is_busy():
+    spec = importlib.util.spec_from_file_location("privacy_service_cache", Path(__file__).parents[1] / "scripts/content-privacy-service.py")
+    service = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(service)
+    model = SimpleNamespace(redact=lambda text: SimpleNamespace(text=text, warning=None, detected_spans=[]))
+    detector = service.Detector(model, {"model": "synthetic"}, lock_wait=0.01)
+    raw = json.dumps({"op": "detect", "text": "Already inspected public text"})
+    assert detector.inspect(raw)["ok"] is True
+    with detector.model_lock:
+        assert detector.inspect(raw)["ok"] is True
+        blocked = detector.inspect(json.dumps({"op": "detect", "text": "A different uncached text"}))
+        assert blocked["ok"] is False and blocked["error"] == "detector_busy"
+        health = detector.inspect('{"op":"health"}')
+        assert health["metrics"]["cache_hits"] == 1 and health["metrics"]["busy"] == 1
+
+
 def test_file_templates_and_globs_are_not_person_names():
     assert privacy.rule_spans("Use person-*.md or person-{name}.md or person-?.md") == []
 
@@ -223,6 +240,192 @@ def test_alias_capture_filters_match_new_and_legacy_values(privacy_cfg):
         for selector in [alias, "Alice Example"]:
             assert len(fts.search_captures(conn, query="Synthetic", app_name=selector)) == 2
             assert len(fts.recent_captures(conn, app_name=selector)) == 2
+
+
+def _queued(now, text="Alice Example private narrative"):
+    return {"timestamp": now.isoformat(), "visible_text": text,
+            "window_meta": {"app_name": "Notes", "title": "Private notes"},
+            "screenshot": {"image_base64": "uninspected-pixels"}, "ax_tree": {"raw": "hidden tree"}}
+
+
+def test_queue_is_encrypted_and_replays_original_times_in_order(privacy_cfg, monkeypatch, ac_root):
+    inspect = privacy._rpc
+    now = datetime.now(UTC) - timedelta(minutes=2)
+    later = pending.stage(_queued(now + timedelta(seconds=10)), privacy_cfg)
+    earlier = pending.stage(_queued(now, "Alice Example password=synthetic-secret-42"), privacy_cfg)
+    with pending._db() as conn:
+        rows = conn.execute("SELECT payload FROM pending").fetchall()
+    cipher, _ = pending._crypto()
+    for (blob,) in rows:
+        assert b"Alice Example" not in blob
+        raw = cipher.decrypt(blob)
+        assert b"synthetic-secret-42" not in raw and b"uninspected-pixels" not in raw
+        assert b"hidden tree" not in raw
+    def offline(*args):
+        raise privacy.PrivacyBlocked("detector_unavailable")
+    monkeypatch.setattr(privacy, "_rpc", offline)
+    assert pending.drain(privacy_cfg, scheduler._write_capture) == []
+    assert not list(paths.capture_buffer_dir().glob("*.json"))
+    assert pending.stats()["count"] == 2
+    with pytest.raises(privacy.PrivacyBlocked):
+        pending.assert_ready_before(now + timedelta(minutes=1))
+    monkeypatch.setattr(privacy, "_rpc", inspect)
+    pending._RETRY_AT.clear()
+    written = pending.drain(privacy_cfg, scheduler._write_capture)
+    assert [json.loads(p.read_text())["timestamp"] for p in written] == [earlier.timestamp, later.timestamp]
+    assert all("Alice Example" not in p.read_text() for p in written)
+    assert pending.stats()["count"] == 0
+    assert pending.drain(privacy_cfg, scheduler._write_capture) == []
+
+
+def test_queue_retries_after_write_before_ack_without_duplicate_fts(privacy_cfg, monkeypatch):
+    now = datetime.now(UTC)
+    pending.stage(_queued(now), privacy_cfg)
+    def interrupted_write(safe):
+        scheduler._write_capture(safe)
+        raise OSError("simulated interrupted acknowledgment")
+    pending.drain(privacy_cfg, interrupted_write)
+    assert pending.stats()["count"] == 1
+    pending.drain(privacy_cfg, scheduler._write_capture)
+    assert pending.stats()["count"] == 0
+    assert len(list(paths.capture_buffer_dir().glob("*.json"))) == 1
+    with fts.cursor() as conn:
+        assert conn.execute("SELECT count(*) FROM captures").fetchone()[0] == 1
+
+
+def test_queue_bounds_expiry_and_loss_counters(privacy_cfg, monkeypatch):
+    monkeypatch.setattr(pending, "MAX_ITEMS", 2)
+    now = datetime.now(UTC)
+    for i in range(3):
+        pending.stage(_queued(now - timedelta(seconds=i)), privacy_cfg)
+    assert pending.stats()["count"] == 2 and pending.stats()["evicted"] == 1
+    monkeypatch.setattr(pending.time, "time", lambda: now.timestamp() + pending.TTL_SECONDS + 10)
+    pending.prune(privacy_cfg)
+    assert pending.stats()["count"] == 0 and pending.stats()["expired"] == 2
+
+
+def test_recovered_queue_extends_cold_timeline_lookback(privacy_cfg, monkeypatch):
+    from openchronicle.timeline import tick
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    captured = now - timedelta(hours=2)
+    pending.stage(_queued(captured), privacy_cfg)
+    pending.drain(privacy_cfg, scheduler._write_capture)
+    assert pending.stats()["count"] == 0
+    with pytest.raises(privacy.PrivacyBlocked):
+        pending.assert_ready_before(now, include_recovery=True)
+    monkeypatch.setattr(tick, "_now", lambda: now)
+    monkeypatch.setattr(llm, "call_llm", lambda *a, **kw: SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content='{"entries":["Synthetic activity"]}', tool_calls=None))]))
+    privacy_cfg.timeline.cold_lookback_minutes = 5
+    assert tick.tick_now(privacy_cfg) == 1
+    assert pending.stats()["recovery_floor"] is None
+    with fts.cursor() as conn:
+        assert timeline_store.get_latest_end(conn) > captured
+
+
+def test_buffer_cleanup_cannot_cross_pending_capture(privacy_cfg):
+    import os
+    now = datetime.now(UTC) - timedelta(minutes=2)
+    pending.stage(_queued(now), privacy_cfg)
+    later = scheduler._write_capture(_queued(now + timedelta(seconds=10)))
+    os.utime(later, (0, 0))
+    stats = scheduler.cleanup_buffer(1, (now + timedelta(minutes=10)).isoformat(), max_mb=1)
+    assert stats["deleted"] == 0 and later.exists()
+
+
+def test_capture_dedup_retains_pending_retry_and_recaptures_after_loss(privacy_cfg, monkeypatch):
+    now = datetime.now(UTC).replace(microsecond=0)
+    stamps = iter([now, now, now + timedelta(seconds=2)])
+    monkeypatch.setattr(scheduler, "_build_capture", lambda *a, **kw: pending.stage(_queued(next(stamps)), privacy_cfg))
+    runner = scheduler._CaptureRunner(privacy_cfg.capture, SimpleNamespace())
+    monkeypatch.setattr(runner, "_replay_pending", lambda: None)
+    runner.run({"event_type": "test"})
+    runner.run({"event_type": "test"})
+    assert pending.stats()["count"] == 1
+    pending.discard(runner._last_pending_id)
+    runner.run({"event_type": "test"})
+    assert pending.stats()["count"] == 1
+
+
+def test_pending_prevents_empty_timeline_and_session_from_being_marked_done(privacy_cfg, monkeypatch):
+    now = datetime.now(UTC) - timedelta(minutes=10)
+    pending.stage(_queued(now), privacy_cfg)
+    monkeypatch.setattr(llm, "call_llm", lambda *a, **k: pytest.fail("external call"))
+    with fts.cursor() as conn:
+        with pytest.raises(privacy.PrivacyBlocked):
+            aggregator.produce_block_for_window(privacy_cfg, conn, start=now, end=now + timedelta(minutes=5))
+        result = session_reducer._reduce_window_locked(privacy_cfg, conn,
+            session_id="offline-session", session_start=now, session_end=now + timedelta(minutes=5),
+            window_start=now, window_end=now + timedelta(minutes=5), is_final=True)
+        assert not result.succeeded
+        row = session_store.get_by_id(conn, "offline-session")
+        assert row.status == "failed" and row.retry_count == 0 and row.next_retry_at is not None
+
+
+@pytest.mark.parametrize("endpoint", ["http://itx.example.ts.net/v1/inspect", "https://example.com/v1/inspect",
+    "https://itx.example.ts.net/other", "https://user:pass@itx.example.ts.net/v1/inspect"])
+def test_remote_refuses_unsafe_endpoints_before_network(privacy_cfg, endpoint):
+    privacy_cfg.capture.content_privacy_endpoint = endpoint
+    with pytest.raises(privacy.PrivacyBlocked, match="invalid_configuration"):
+        privacy._remote_rpc(endpoint, {"op": "health"}, 1)
+
+
+@pytest.mark.parametrize("change", [{"revision": "wrong"}, {"offset_unit": "utf16"}, {"protocol": "unknown"}])
+def test_remote_checks_version_and_offsets_and_bypasses_proxy(privacy_cfg, monkeypatch, change):
+    import httpx
+    key = privacy.remote_token_path()
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("T" * 43)
+    key.chmod(0o600)
+    real_client = httpx.Client
+    def transport(request):
+        assert request.headers["Authorization"] == "Bearer " + "T" * 43
+        return httpx.Response(200, json={"ok": True, "model": "openai/privacy-filter",
+            "revision": privacy.MODEL_REVISION, "protocol": privacy.WIRE_PROTOCOL,
+            "offset_unit": "unicode_codepoint", **change})
+    def client(**kwargs):
+        assert kwargs["trust_env"] is False and kwargs["follow_redirects"] is False
+        return real_client(transport=httpx.MockTransport(transport), **kwargs)
+    monkeypatch.setattr(httpx, "Client", client)
+    privacy_cfg.capture.content_privacy_endpoint = "https://itx.example.ts.net:8443/v1/inspect"
+    with pytest.raises(privacy.PrivacyBlocked, match="invalid_response"):
+        privacy._remote_rpc(privacy_cfg.capture.content_privacy_endpoint, {"op": "health"}, 1)
+
+
+@pytest.mark.parametrize("error", ["detector_busy", "inspection_timeout"])
+def test_remote_detection_retries_within_same_deadline(monkeypatch, error):
+    remaining_budgets = []
+    sleeps = []
+    monkeypatch.setattr(privacy.time, "sleep", sleeps.append)
+
+    def request(remaining):
+        remaining_budgets.append(remaining)
+        if len(remaining_budgets) == 1:
+            raise privacy.PrivacyBlocked(error)
+        return {"ok": True}
+
+    assert privacy._serialized_remote_detection(request, 5) == {"ok": True}
+    assert len(remaining_budgets) == 2
+    assert 0 < remaining_budgets[1] <= remaining_budgets[0] <= 5
+    assert sleeps == [0.25]
+
+
+def test_remote_detection_waits_for_slot_and_fails_closed():
+    with privacy._REMOTE_DETECT_LOCK:
+        with pytest.raises(privacy.PrivacyBlocked, match="inspection_timeout"):
+            privacy._serialized_remote_detection(
+                lambda _: pytest.fail("sent a concurrent inspection"), 0.01,
+            )
+
+    attempts = []
+
+    def invalid_reply(remaining):
+        attempts.append(remaining)
+        raise privacy.PrivacyBlocked("invalid_response")
+
+    with pytest.raises(privacy.PrivacyBlocked, match="invalid_response"):
+        privacy._serialized_remote_detection(invalid_reply, 5)
+    assert len(attempts) == 1
 
 
 def test_multimodal_llm_payload_fails_closed(privacy_cfg):

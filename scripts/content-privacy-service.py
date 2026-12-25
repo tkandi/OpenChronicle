@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import signal
@@ -13,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MAX_BYTES = 2_000_000
@@ -76,31 +78,163 @@ def detect_chunks(model, text: str, cache: OrderedDict, *, budget: float = 20):
     return spans
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--socket", required=True)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--device", choices=("cpu", "mps"), default="cpu")
-    parser.add_argument("--context", type=int, default=1024)
-    args = parser.parse_args()
-    os.umask(0o077)
+class Detector:
+    """Serialize GPU misses; serve already inspected hashes without GPU waiting."""
+
+    def __init__(self, model, identity: dict, *, lock_wait: float = 2):
+        self.model = model
+        self.identity = identity
+        self.lock_wait = lock_wait
+        self.model_lock = threading.Lock()
+        self.cache_lock = threading.Lock()
+        self.cache: OrderedDict[str, list] = OrderedDict()
+        self.chunks: OrderedDict[str, list] = OrderedDict()
+        self.metrics = dict(requests=0, cache_hits=0, busy=0, timeouts=0, failures=0)
+        self.active_started = None
+
+    def cached(self, digest):
+        with self.cache_lock:
+            if digest in self.cache:
+                self.cache.move_to_end(digest)
+                self.metrics["cache_hits"] += 1
+                return self.cache[digest]
+        return None
+
+    def failure(self, code, metric):
+        with self.cache_lock:
+            self.metrics[metric] += 1
+        return {"ok": False, "error": code, **self.identity}
+
+    def inspect(self, raw):
+        try:
+            request = json.loads(raw)
+            op = request.get("op")
+            if op == "health" and set(request) == {"op"}:
+                with self.cache_lock:
+                    metrics = dict(self.metrics)
+                    metrics["active_seconds"] = round(time.monotonic()-self.active_started, 2) if self.active_started else 0
+                return {"ok": True, **self.identity, "metrics": metrics}
+            if op != "detect" or set(request) != {"op", "text"}:
+                raise ValueError("invalid operation")
+            text = request["text"]
+            if not isinstance(text, str) or len(text) > MAX_CHARS:
+                raise ValueError("invalid input")
+            digest = hashlib.sha256(text.encode()).hexdigest()
+            started = time.monotonic()
+            with self.cache_lock:
+                self.metrics["requests"] += 1
+            rows = self.cached(digest)
+            cache_hit = rows is not None
+            if rows is None:
+                if not self.model_lock.acquire(timeout=self.lock_wait):
+                    return self.failure("detector_busy", "busy")
+                try:
+                    rows = self.cached(digest)
+                    cache_hit = rows is not None
+                    if rows is None:
+                        with self.cache_lock:
+                            self.active_started = time.monotonic()
+                        rows = detect_chunks(self.model, text, self.chunks)
+                        with self.cache_lock:
+                            self.cache[digest] = rows
+                            if len(self.cache) > 256:
+                                self.cache.popitem(last=False)
+                finally:
+                    with self.cache_lock:
+                        self.active_started = None
+                    self.model_lock.release()
+            return {"ok": True, "sha256": digest, "spans": rows,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "cache_hit": cache_hit, **self.identity}
+        except TimeoutError:
+            return self.failure("inspection_timeout", "timeouts")
+        except Exception:
+            return self.failure("inspection_failed", "failures")
+
+
+def load_detector(checkpoint, revision, device, context=1024):
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["OPF_MOE_TRITON"] = "0"
-    checkpoint = Path(args.checkpoint).resolve(strict=True)
+    checkpoint = Path(checkpoint).resolve(strict=True)
     if not (checkpoint / "config.json").is_file():
-        raise SystemExit("privacy service: checkpoint unavailable")
+        raise RuntimeError("checkpoint_unavailable")
     import torch
     from opf import OPF
     torch.set_num_threads(4)
-    model = OPF(model=checkpoint, device=args.device, context_window_length=args.context)
+    if device == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("cuda_unavailable")
+    model = OPF(model=checkpoint, device=device, context_window_length=context)
     model.redact("This is a synthetic readiness check.")
-    cache: OrderedDict[str, list] = OrderedDict()
-    chunks: OrderedDict[str, list] = OrderedDict()
-    model_lock = threading.Lock()
-    identity = {"model": "openai/privacy-filter", "revision": args.revision,
-                "device": args.device}
+    return Detector(model, {"model": "openai/privacy-filter", "revision": revision,
+                           "device": device, "protocol": "opf-spans-v1", "offset_unit": "unicode_codepoint"})
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkpoint", required=True)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--socket")
+    transport.add_argument("--http-port", type=int)
+    parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--device", choices=("cpu", "mps", "cuda"), default="cpu")
+    parser.add_argument("--context", type=int, default=1024)
+    args = parser.parse_args()
+    token = None
+    if args.http_port:
+        if not args.token_file:
+            raise SystemExit("privacy service: token file required")
+        token = args.token_file.read_text().strip()
+        import re
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", token):
+            raise SystemExit("privacy service: invalid token")
+    os.umask(0o077)
+    inspect = load_detector(args.checkpoint, args.revision, args.device, args.context).inspect
+
+    if args.http_port:
+        class HTTPHandler(BaseHTTPRequestHandler):
+            def setup(self):
+                super().setup()
+                self.connection.settimeout(5)
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                try:
+                    if self.path != "/v1/inspect":
+                        self.send_error(404)
+                        return
+                    if not hmac.compare_digest(self.headers.get("Authorization", ""), "Bearer " + token):
+                        self.send_error(401)
+                        return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if self.headers.get("Transfer-Encoding") or not 0 < length <= MAX_BYTES:
+                        self.send_error(413)
+                        return
+                    raw = self.rfile.read(length)
+                    if len(raw) != length:
+                        return
+                    body = json.dumps(inspect(raw)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    return
+
+        class HTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request, client_address):
+                pass
+
+        # TLS is terminated by private Tailscale Serve. No LAN/public listener.
+        with HTTPServer(("127.0.0.1", args.http_port), HTTPHandler) as server:
+            server.serve_forever(poll_interval=0.5)
+        return
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -111,34 +245,7 @@ def main() -> None:
                 raw = self.rfile.readline(MAX_BYTES + 1)
                 if len(raw) > MAX_BYTES or not raw.endswith(b"\n"):
                     raise ValueError("invalid request")
-                request = json.loads(raw)
-                op = request.get("op")
-                if op == "health" and set(request) == {"op"}:
-                    response = {"ok": True, **identity}
-                elif op == "detect" and set(request) == {"op", "text"}:
-                    text = request["text"]
-                    if not isinstance(text, str) or len(text) > MAX_CHARS:
-                        raise ValueError("invalid input")
-                    digest = hashlib.sha256(text.encode()).hexdigest()
-                    started = time.monotonic()
-                    if not model_lock.acquire(timeout=2):
-                        raise TimeoutError("busy")
-                    try:
-                        if digest in cache:
-                            rows = cache[digest]
-                            cache.move_to_end(digest)
-                        else:
-                            rows = detect_chunks(model, text, chunks)
-                            cache[digest] = rows
-                            if len(cache) > 256:
-                                cache.popitem(last=False)
-                    finally:
-                        model_lock.release()
-                    response = {"ok": True, "sha256": digest, "spans": rows,
-                                "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
-                                **identity}
-                else:
-                    raise ValueError("invalid operation")
+                response = inspect(raw)
             except Exception:
                 response = {"ok": False, "error": "inspection_failed"}
             with suppress(OSError, ValueError):

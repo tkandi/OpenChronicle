@@ -23,6 +23,7 @@ from .. import content_privacy
 from ..config import Config
 from ..logger import get
 from ..prompts import load as load_prompt
+from ..session import store as session_store
 from ..store import entries as entries_mod
 from ..store import files as files_mod
 from ..store import fts
@@ -57,6 +58,7 @@ def classify_window(
     start: datetime,
     end: datetime,
     include_prior_day: bool = False,
+    timeline_end: datetime | None = None,
 ) -> ClassifyResult:
     """Classify event-daily entries for ``session_id`` within ``[start, end)``.
 
@@ -74,7 +76,7 @@ def classify_window(
     if not cfg.reducer.enabled:
         return ClassifyResult(session_id=session_id, skipped_reason="reducer disabled")
 
-    with fts.cursor() as conn:
+    with session_store.processing_lock(session_id), fts.cursor() as conn:
         entries_mod.write_preset_files(conn)
 
         focus_entries = _focus_entries_in_range(
@@ -89,7 +91,7 @@ def classify_window(
                 skipped_reason="no session entries in window",
             )
 
-        timeline_text = _render_timeline_blocks(conn, start, end)
+        timeline_text = _render_timeline_blocks(conn, start, timeline_end or end)
         prior_day_text = _render_prior_day(start) if include_prior_day else ""
 
         context = _assemble_context(
@@ -157,6 +159,7 @@ def classify_after_reduce(
         start=effective_start,
         end=window_end,
         include_prior_day=True,
+        timeline_end=session_end,
     )
 
 

@@ -88,7 +88,7 @@ def reduce_session(
     session if no flush has happened). Opens its own DB connection so
     this is safe to call from a background thread.
     """
-    with fts.cursor() as conn:
+    with session_store.processing_lock(session_id), fts.cursor() as conn:
         existing = session_store.get_by_id(conn, session_id)
         flush_end = existing.flush_end if existing and existing.flush_end else None
         window_start = flush_end if flush_end and flush_end > start_time else start_time
@@ -118,7 +118,7 @@ def flush_active_session(
     sessions) or if the LLM call failed (no retry bookkeeping — the next
     flush covers the missed window).
     """
-    with fts.cursor() as conn:
+    with session_store.processing_lock(session_id), fts.cursor() as conn:
         existing = session_store.get_by_id(conn, session_id)
         if existing is None:
             session_store.insert(
@@ -180,6 +180,21 @@ def _reduce_window_locked(
             session_id=session_id, succeeded=True, written=False,
             start_time=session_start, end_time=session_end, is_final=is_final,
         )
+
+    if content_privacy.enabled(cfg):
+        from .. import privacy_pending
+        try:
+            privacy_pending.assert_ready_before(window_end, include_recovery=True)
+        except content_privacy.PrivacyBlocked:
+            if is_final:
+                session_store.mark_privacy_pending(
+                    conn, session_id,
+                    next_retry_at=datetime.now().astimezone() + timedelta(minutes=5),
+                )
+            return ReduceResult(
+                session_id=session_id, succeeded=False, written=False,
+                start_time=session_start, end_time=session_end, is_final=is_final,
+            )
 
     blocks = _blocks_for_session(conn, window_start, window_end)
     if not blocks:
