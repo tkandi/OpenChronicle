@@ -124,25 +124,33 @@ def _capture_buffer_status() -> dict:
     list in one helper matters on long-running installations with tens of
     thousands of capture records.
     """
+    import sqlite3
+    from contextlib import closing
+
     buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        return {
-            "count": 0,
-            "last_file": None,
-            "timestamp": None,
-            "app": None,
-        }
-
-    json_files = sorted(p for p in buf.iterdir() if p.suffix == ".json")
-    if not json_files:
-        return {
-            "count": 0,
-            "last_file": None,
-            "timestamp": None,
-            "app": None,
-        }
-
-    latest = json_files[-1]
+    if buf.is_symlink():
+        raise ValueError("unsafe capture buffer")
+    names = set()
+    if buf.exists():
+        with os.scandir(buf) as directory:
+            for item in directory:
+                if item.name.endswith(".json") and item.is_file(follow_symlinks=False):
+                    names.add(item.name[:-5])
+    # One covering-index pass, no history text or per-row file opens.
+    try:
+        db = paths.index_db()
+        if db.exists():
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+                conn.execute("PRAGMA query_only=ON")
+                indexed = {row[0] for row in conn.execute("SELECT id FROM captures")}
+        else:
+            indexed = set()
+        stats = dict(indexed=len(indexed), index_only=len(indexed - names), unindexed=len(names - indexed))
+    except (OSError, sqlite3.Error):
+        stats = dict(indexed=None, index_only=None, unindexed=None)
+    if not names:
+        return dict(count=0, last_file=None, timestamp=None, app=None, **stats)
+    latest = buf / (max(names) + ".json")
     try:
         data = json.loads(latest.read_bytes())
         meta = data.get("window_meta") or {}
@@ -153,7 +161,8 @@ def _capture_buffer_status() -> dict:
         app_name = None
 
     return {
-        "count": len(json_files),
+        **stats,
+        "count": len(names),
         "last_file": latest.name,
         "timestamp": timestamp,
         "app": app_name,
@@ -323,6 +332,7 @@ def _status_payload(
             "file": capture_buffer["last_file"],
         },
         "buffer": {
+            **{k: capture_buffer.get(k) for k in ("indexed", "index_only", "unindexed")},
             "count": capture_buffer["count"],
             "last_file": capture_buffer["last_file"],
         },
@@ -483,6 +493,8 @@ def status(
     buffer = payload["buffer"]
     last_file = buffer["last_file"] or "(none)"
     table.add_row("Buffer", f"{buffer['count']} files, last: {last_file}")
+    table.add_row("Capture index", "unavailable" if buffer.get("indexed") is None else
+                  f"{buffer['indexed']} indexed, {buffer['index_only']} index-only, {buffer['unindexed']} file-only")
 
     sessions = payload["sessions"]
     table.add_row(

@@ -76,9 +76,16 @@ def _format_response(
 ) -> dict[str, Any]:
     meta = data.get("window_meta") or {}
     focused = data.get("focused_element") or {}
-    shot = data.get("screenshot") or {}
+    shot = data["screenshot"] if isinstance(data.get("screenshot"), dict) else {}
     shots = data.get("screenshots") if isinstance(data.get("screenshots"), list) else []
+    stripped = bool(data.get("screenshot_stripped"))
+    if stripped:
+        shot, shots = {}, []
+    available = bool(shot.get("image_base64") or any(
+        isinstance(item, dict) and item.get("image_base64") for item in shots))
     out: dict[str, Any] = {
+        "file_stem": path.stem, "availability": "stripped" if stripped else "available",
+        "source": "buffer", "screenshot_available": available,
         "timestamp": data.get("timestamp"),
         "file": path.name,
         "app_name": meta.get("app_name"),
@@ -139,9 +146,7 @@ def _exact(stem, app_name, window_title_substring, include_screenshot):
                     "screenshot_available": False}
         if not _matches(data, app_name, window_title_substring):
             return None
-        return {**_format_response(path, data, include_screenshot), "file_stem": stem,
-                "availability": "stripped" if data.get("screenshot_stripped") else "available",
-                "source": "buffer"}
+        return _format_response(path, data, include_screenshot)
 
 
 def availability(stem):
@@ -150,6 +155,12 @@ def availability(stem):
         return "file_present" if locate(stem).is_file() else "index_only"
     except (OSError, ValueError):
         return "unverified"
+
+
+def _index_info(stem):
+    status = availability(stem)
+    return {"availability": status, "source": "index",
+            "screenshot_available": None if status == "file_present" else False}
 
 
 def read_recent_capture(
@@ -163,6 +174,7 @@ def read_recent_capture(
 ) -> dict[str, Any] | None:
     """Return the capture that best matches the given time + filters.
 
+    ``file_stem`` selects only that id and never substitutes a nearby capture.
     ``at`` None → newest matching capture overall.
     ``at`` set → nearest-in-time match, bounded by ``max_age_minutes`` on either side.
     """
@@ -225,8 +237,7 @@ def search_captures(
     """BM25 + snippet search over the S1 FTS index.
 
     Returns a list of light-weight hits — `file_stem` is the handle to follow
-    up with `read_recent_capture(at=<timestamp>, app_name=<app>)` for the
-    full visible_text + screenshot.
+    up with `read_recent_capture(file_stem=<id>)`. Index-only evidence has no screenshot.
     """
     from .. import content_privacy
     with fts_store.cursor() as conn:
@@ -248,7 +259,7 @@ def search_captures(
             "snippet": h.snippet,
             "rank": h.rank,
             "file_stem": h.id,
-            "availability": availability(h.id),
+            **_index_info(h.id),
             "focused_role": h.focused_role,
             "focused_value_preview": (h.focused_value or "")[:200],
         }
@@ -342,7 +353,7 @@ def current_context(
                     "focused_role": r.focused_role,
                     "focused_value": r.focused_value,
                     "visible_text": visible,
-                    "file_stem": r.id, "availability": availability(r.id),
+                    "file_stem": r.id, **_index_info(r.id),
                 }
             )
         timeline = _recent_timeline_blocks(conn, timeline_limit)
@@ -356,7 +367,7 @@ def current_context(
                 "app_name": r.app_name,
                 "window_title": r.window_title,
                 "focused_role": r.focused_role,
-                "file_stem": r.id, "availability": availability(r.id),
+                "file_stem": r.id, **_index_info(r.id),
             }
         )
 

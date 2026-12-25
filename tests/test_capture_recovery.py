@@ -121,3 +121,44 @@ def test_inventory_fingerprints_index_only_evidence(ac_root):
         c.execute("UPDATE captures SET visible_text='changed'")
     with pytest.raises(ValueError):
         catalog.inventory(ac_root)
+
+
+def test_counts_distinguish_index_only_and_file_only_without_hydration(ac_root, monkeypatch):
+    from pathlib import Path
+    missing = sample()
+    missing.unlink()
+    present = sample("new", "2026-02-03T10:11:13+08:00")
+    (paths.capture_buffer_dir() / "0.json").write_text("{}")
+    read = Path.read_bytes
+    opened = []
+    def watched(path):
+        if path.suffix == ".json":
+            opened.append(path)
+        return read(path)
+    monkeypatch.setattr(Path, "read_bytes", watched)
+    info = cli._capture_buffer_status()
+    assert info["count"] == info["indexed"] == 2
+    assert info["index_only"] == info["unindexed"] == 1
+    assert opened == [present]
+    present.unlink()
+    (paths.capture_buffer_dir() / "0.json").unlink()
+    assert cli._capture_buffer_status()["index_only"] == 2
+
+
+def test_stripped_and_unavailable_images_never_hydrated_from_other_sources(ac_root):
+    path = sample()
+    assert captures.read_recent_capture(file_stem=path.stem)["screenshot_available"]
+    data = json.loads(path.read_text())
+    data["screenshot_stripped"] = True
+    path.write_text(json.dumps(data))
+    for lookup in (dict(file_stem=path.stem), dict(at=TS)):
+        hit = captures.read_recent_capture(include_screenshot=True, **lookup)
+        assert hit["availability"] == "stripped" and not hit["screenshot_available"]
+        assert hit["source"] == "buffer" and "sentinel" not in json.dumps(hit)
+    shadow = ac_root / ".review-archive/files"
+    shadow.mkdir(parents=True)
+    path.rename(shadow / path.name)
+    exact = captures.read_recent_capture(file_stem=path.stem, include_screenshot=True)
+    assert exact["source"] == "index" and exact["availability"] == "index_only"
+    assert not exact["screenshot_available"]
+    assert captures.read_recent_capture(at=TS) is None

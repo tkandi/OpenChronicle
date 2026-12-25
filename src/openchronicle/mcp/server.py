@@ -245,7 +245,7 @@ Use it to recover context, not to invent certainty.
 
 - `current_context()` — one-shot snapshot of the current/recent screen context with visible text and timeline blocks. Default for present-tense or ambiguous-reference questions.
 - `search_captures(query, since?, until?, app_name?, limit?)` — BM25 over the raw screen buffer. Use for exact strings the user likely saw or typed: error messages, code symbols, file paths, URLs, doc titles.
-- `read_recent_capture(at?, app_name?, window_title_substring?, ...)` — hydrate one recent capture in full. Use after a `search_captures` hit or when a compressed entry points you to a raw breadcrumb.
+- `read_recent_capture(file_stem=...)` — follow an exact search result ID. Index-only evidence has no screenshot. Use `at` only for explicit nearest-time lookups.
 
 ### Reference
 
@@ -329,6 +329,16 @@ def build_server(cfg: Config | None = None):
             return [restore_lookup(item) for item in value]
         return value
 
+    def withhold_image_status(value):
+        if isinstance(value, dict):
+            if "screenshot_available" in value:
+                value["screenshot_available"] = False
+            for item in value.values():
+                withhold_image_status(item)
+        elif isinstance(value, list):
+            for item in value:
+                withhold_image_status(item)
+
     def protected(fn):
         @wraps(fn)
         def wrapped(*args, **kwargs):
@@ -345,6 +355,7 @@ def build_server(cfg: Config | None = None):
                     return result
                 with privacy_audit.scope("mcp", fn.__name__):
                     safe = content_privacy.sanitize_payload(json.loads(result), cfg)
+                withhold_image_status(safe)
                 if isinstance(safe, dict):
                     safe["content_privacy"] = {"policy": content_privacy.POLICY_VERSION,
                                                "filtered": True, "images_omitted": True}

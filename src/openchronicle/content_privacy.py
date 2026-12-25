@@ -44,7 +44,7 @@ _TIME_KEYS = {"timestamp", "created", "updated", "time", "start_time", "end_time
 _SECRET_NAME = r"(?:(?:[A-Za-z][A-Za-z0-9]{0,63}[_ .-]){0,4}(?:password|passwd|pwd|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|client[_ -]?secret|secret|token|authorization|session[_ -]?(?:id|token)|private[_ -]?key|recovery[_ -]?code|cvv|pin|cookie)|密码|密钥|令牌|恢复码|验证码)"
 _SECRET_KEY = re.compile(r"(?i)" + _SECRET_NAME)
 _NUMBER_KEY = re.compile(r"(?i)(?:.*(?:phone|mobile|account|bank|card|password|secret|token).*|身份证|银行卡|手机号)")
-_STRUCTURAL_KEYS = frozenset(["timestamp", "schema_version", "trigger", "event_type", "app", "app_name", "bundle_id", "title", "window_title", "window_meta", "focused_element", "role", "subrole", "identifier", "value", "is_editable", "value_length", "visible_text", "url", "ax_unavailable", "ax_skipped", "content_privacy", "policy", "images_omitted", "path", "description", "tags", "status", "entry_count", "created", "updated", "entries", "count", "query", "results", "content", "rank", "superseded_by", "body", "file", "file_stem", "focused_role", "focused_value", "focused_value_preview", "screenshot_stripped", "start_time", "end_time", "time", "timezone", "summary", "sub_tasks", "apps_used", "capture_count", "top_k", "limit", "since", "until", "tail_n", "include_superseded", "paths", "prefix_filter", "id", "old_entry_id", "new_id", "new_content", "reason", "name", "ok", "error", "retryable", "recent_captures_headline", "recent_captures_fulltext", "recent_timeline_blocks", "schema"])
+_STRUCTURAL_KEYS = frozenset(["timestamp", "schema_version", "trigger", "event_type", "app", "app_name", "bundle_id", "title", "window_title", "window_meta", "focused_element", "role", "subrole", "identifier", "value", "is_editable", "value_length", "visible_text", "url", "ax_unavailable", "ax_skipped", "content_privacy", "policy", "images_omitted", "path", "description", "tags", "status", "entry_count", "created", "updated", "entries", "count", "query", "results", "content", "rank", "superseded_by", "body", "file", "file_stem", "source", "availability", "screenshot_available", "focused_role", "focused_value", "focused_value_preview", "screenshot_stripped", "start_time", "end_time", "time", "timezone", "summary", "sub_tasks", "apps_used", "capture_count", "top_k", "limit", "since", "until", "tail_n", "include_superseded", "paths", "prefix_filter", "id", "old_entry_id", "new_id", "new_content", "reason", "name", "ok", "error", "retryable", "recent_captures_headline", "recent_captures_fulltext", "recent_timeline_blocks", "schema"])
 
 
 class InspectedCapture(dict):
@@ -602,7 +602,17 @@ def _sanitize_payload(payload: Any, cfg: Any, *, _local_only: bool) -> Any:
         payload = scope.expand_confirmed(payload, reinspect_people=not _local_only)
         leaves: dict[str, set[str]] = {}
         def system_time(key, value):
-            return key in _TIME_KEYS and isinstance(value, str) and _SYSTEM_TIME.fullmatch(value)
+            if not isinstance(value, str):
+                return False
+            if key == "source":
+                return value in ("index", "buffer")
+            if key == "availability":
+                return value in ("available", "file_present", "index_only", "stripped", "unverified")
+            if key == "file_stem":
+                return bool(re.fullmatch(
+                    r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d{1,6})?(?:[pm-]\d{2}-\d{2}|Z)(?:~[a-f0-9]{64})?",
+                    value, re.ASCII))
+            return key in _TIME_KEYS and _SYSTEM_TIME.fullmatch(value)
         def collect(value, key="text"):
             key = _canonical_key(key)
             if isinstance(value, str):

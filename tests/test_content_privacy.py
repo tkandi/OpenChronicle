@@ -545,3 +545,29 @@ def test_mcp_lookup_exception_cannot_echo_restored_identity(privacy_cfg, monkeyp
     result = asyncio.run(server.call_tool("read_memory", {"path": "person-anyone.md"}))
     assert "Alice Morgan" not in str(result)
     assert "local memory lookup failed" in str(result)
+
+
+def test_exact_id_and_screenshot_policy_in_mcp(privacy_cfg):
+    stamp = "2026-10-08T12:00:00+08:00"
+    stem = scheduler._safe_filename(stamp)
+    path = paths.capture_buffer_dir() / (stem + ".json")
+    path.write_text(json.dumps({"timestamp": stamp, "visible_text": "Alice Example",
+                                "screenshot": {"image_base64": "sensitive-pixels"}}))
+    with fts.cursor() as conn:
+        fts.insert_capture(conn, id=stem, timestamp=stamp, app_name="", bundle_id="", window_title="",
+                           focused_role="", focused_value="", visible_text="Alice Example", url="")
+    server = mcp_server.build_server(privacy_cfg)
+    for present in (True, False):
+        if not present:
+            path.unlink()
+        response = asyncio.run(server.call_tool("read_recent_capture",
+                                               {"file_stem": stem, "include_screenshot": True}))
+        raw = str(response)
+        assert "Alice Example" not in raw and "sensitive-pixels" not in raw
+        assert "PRIVATE_PERSON" in raw and stem in raw
+        assert "screenshot_available" in raw and "false" in raw.lower()
+        assert ("available" if present else "index_only") in raw
+        assert ("buffer" if present else "index") in raw
+    disguised = privacy.sanitize_payload({"source": "Alice Example", "file_stem": "Alice Example",
+                                         "availability": "Alice Example"}, privacy_cfg)
+    assert "Alice Example" not in json.dumps(disguised)
