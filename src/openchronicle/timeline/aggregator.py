@@ -14,14 +14,17 @@ fields are back-rendered via ``ax_tree_to_markdown`` as a fallback.
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 from .. import content_privacy, paths
 from ..capture.ax_models import ax_tree_to_markdown
 from ..config import Config
 from ..logger import get
 from ..prompts import load as load_prompt
+from ..writer import llama_cpp
 from ..writer import llm as llm_mod
 from . import store
 
@@ -79,17 +82,28 @@ def _stem_to_dt(stem: str) -> datetime | None:
         return None
 
 
+class CaptureIndex:
+    """One directory snapshot per tick, queried in timestamp order."""
+
+    def __init__(self) -> None:
+        buf = paths.capture_buffer_dir()
+        records = []
+        if buf.exists():
+            for p in buf.iterdir():
+                if p.suffix == ".json" and p.is_file():
+                    stamp = _stem_to_dt(p.stem)
+                    if stamp is not None:
+                        records.append((stamp, p))
+        records.sort()
+        self.times = [stamp for stamp, _ in records]
+        self.files = [p for _, p in records]
+
+    def between(self, start: datetime, end: datetime) -> list[Path]:
+        return self.files[bisect_left(self.times, start):bisect_left(self.times, end)]
+
+
 def captures_in_window(start: datetime, end: datetime) -> list[Path]:
-    buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        return []
-    files: list[Path] = []
-    for p in sorted(buf.iterdir()):
-        if p.suffix != ".json" or not p.is_file():
-            continue
-        if _capture_stem_in_window(p.stem, start, end):
-            files.append(p)
-    return files
+    return CaptureIndex().between(start, end)
 
 
 def _load_captures(capture_files: list[Path]) -> list[tuple[Path, dict]]:
@@ -116,7 +130,9 @@ def _load_captures(capture_files: list[Path]) -> list[tuple[Path, dict]]:
     return parsed
 
 
-def _format_events(parsed: list[tuple[Path, dict]]) -> tuple[str, list[str]]:
+def _format_events(
+    parsed: list[tuple[Path, dict]], *, full: bool = False, first_number: int = 1,
+) -> tuple[str, list[str]]:
     """Render captures for the timeline prompt. Returns (events_text, apps_used).
 
     Reads the structured S1 fields written by ``capture/s1_parser.py`` —
@@ -128,8 +144,8 @@ def _format_events(parsed: list[tuple[Path, dict]]) -> tuple[str, list[str]]:
     lines: list[str] = []
     apps: set[str] = set()
 
-    files = parsed[-_MAX_EVENTS_PER_WINDOW:]
-    for i, (p, data) in enumerate(files, 1):
+    files = parsed if full else parsed[-_MAX_EVENTS_PER_WINDOW:]
+    for i, (p, data) in enumerate(files, first_number):
         ts_raw = str(data.get("timestamp", p.stem))
         ts = _short_time(ts_raw)
 
@@ -182,7 +198,7 @@ def _format_events(parsed: list[tuple[Path, dict]]) -> tuple[str, list[str]]:
             visible_text = ax_tree_to_markdown(ax) if ax else ""
         visible_text = str(visible_text).strip()
         if visible_text:
-            if len(visible_text) > _PER_CAPTURE_TEXT_LIMIT:
+            if not full and len(visible_text) > _PER_CAPTURE_TEXT_LIMIT:
                 visible_text = visible_text[:_PER_CAPTURE_TEXT_LIMIT] + "\n…(truncated)"
             preview = visible_text.replace("\n", " ")
             lines.append(f"| {preview}")
@@ -204,12 +220,99 @@ def _format_window(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M")
 
 
+def _timeline_entries(cfg: Config, prompt: str) -> list[str]:
+    response = llm_mod.call_llm(cfg, "timeline", messages=[{"role": "user", "content": prompt}], json_mode=True)
+    text = llm_mod.extract_text(response).strip()
+    data = json.loads(text) if text else {}
+    raw = data.get("entries") if isinstance(data, dict) else None
+    return [str(e).strip() for e in raw if str(e).strip()] if isinstance(raw, list) else []
+
+
+def _llama_entries(
+    cfg: Config, parsed: list[tuple[Path, dict]], start: datetime, end: datetime, stopping: Event | None,
+):
+    template = load_prompt("timeline_block.md")
+    sources = []
+    apps = set()
+    for number, (path, capture) in enumerate(parsed, 1):
+        event, names = _format_events([(path, capture)], full=True, first_number=number)
+        apps.update(names)
+        label = f"{number}. [{_short_time(str(capture.get('timestamp', path.stem)))}] {names[0]}"
+        sources.append((number, names[0], label, event))
+
+    def divide(source):
+        number, app, label, event = source
+        parts = llama_cpp.split_text(event) if len(event) > 256 else None
+        if parts is None:
+            return None
+        return (number, app, label, parts[0]), (number, app, label, parts[1])
+
+    def run(batch):
+        if stopping is not None and stopping.is_set():
+            raise llama_cpp.RouteError("timeline shutdown requested")
+        # A reference is scoped to this request. On a split, each child
+        # renders its own first occurrence, including the full text.
+        first_seen = {}
+        rendered = []
+        for number, app, label, event in batch:
+            if not event.startswith(label):
+                rendered.append(f"{label} (continued)\n{event}")
+                continue
+            key = (app, event[len(label):])
+            original = first_seen.get(key)
+            if original is None:
+                first_seen[key] = number
+                rendered.append(event)
+            else:
+                rendered.append(f"{label} (content identical to snapshot {original})")
+        events = "\n\n".join(rendered)
+        prompt = template.format(start_time=_format_window(start), end_time=_format_window(end),
+                                 capture_count=len(batch), events_text=events)
+        result = _timeline_entries(cfg, prompt)
+        if not result:
+            raise llama_cpp.RouteError("timeline returned no records for a nonempty capture batch")
+        return result
+
+    entries = list(dict.fromkeys(item for group in llama_cpp.batches(sources, run, divide) for item in group))
+    entries.extend(_missing_evidence(parsed, entries))
+    return entries, sorted(apps)
+
+
+def _missing_evidence(parsed: list[tuple[Path, dict]], entries: list[str]) -> list[str]:
+    """Keep the original association of important capture fields if the model omits them."""
+    evidence = []
+    for path, data in parsed:
+        window = data.get("window_meta") or {}
+        app = str(window.get("app_name") or "Unknown")
+        title = str(window.get("title") or "")
+        url = str(data.get("url") or "")
+        focus = data.get("focused_element") or {}
+        authored = str(focus.get("value") or "") if focus.get("is_editable") else ""
+        if len(authored) > 1_500:
+            authored = authored[:1_500] + "…(truncated)"
+        same_window = "\n".join(e for e in entries + evidence
+                                if e.startswith(f"[{app}]") and (not title or title in e))
+        if same_window and all(not value or value in same_window for value in (url, authored)):
+            continue
+        timestamp = _short_time(str(data.get("timestamp", path.stem)))
+        location = f" {title}" if title else ""
+        details = [f"原始快照 {timestamp}"]
+        if url:
+            details.append(f"URL {url}")
+        if authored:
+            details.append(f"输入框原文：{authored}")
+        evidence.append(f"[{app}]{location}: " + "；".join(details))
+    return evidence
+
+
 def produce_block_for_window(
     cfg: Config,
     conn,
     *,
     start: datetime,
     end: datetime,
+    capture_index: CaptureIndex | None = None,
+    stopping: Event | None = None,
 ) -> store.TimelineBlock | None:
     """Build one block. Returns ``None`` if the window is empty or already done."""
     if content_privacy.enabled(cfg):
@@ -221,9 +324,10 @@ def produce_block_for_window(
         )
         return None
 
-    capture_files = captures_in_window(start, end)
+    capture_files = (capture_index.between(start, end) if capture_index is not None
+                     else captures_in_window(start, end))
     if not capture_files:
-        logger.info(
+        logger.debug(
             "timeline: window %s → %s has 0 captures, skipping",
             start.isoformat(), end.isoformat(),
         )
@@ -234,41 +338,32 @@ def produce_block_for_window(
     parsed = _load_captures(capture_files)
     if content_privacy.enabled(cfg):
         parsed = [(p, content_privacy.sanitize_capture(data, cfg)) for p, data in parsed]
-    events_text, apps_used = _format_events(parsed)
     # Use len(parsed) — capture_count must match what the LLM actually sees
     # and what _heuristic_entries can group; len(capture_files) overcounts
     # whenever _load_captures drops a corrupt or non-dict file.
     capture_count = len(parsed)
-    prompt = load_prompt("timeline_block.md").format(
-        start_time=_format_window(start),
-        end_time=_format_window(end),
-        capture_count=capture_count,
-        events_text=events_text,
-    )
-
-    entries: list[str] = []
-    try:
-        resp = llm_mod.call_llm(
-            cfg,
-            "timeline",
-            messages=[{"role": "user", "content": prompt}],
-            json_mode=True,
+    if cfg.model_for("timeline").llama_cpp:
+        if not parsed:
+            return None
+        entries, apps_used = _llama_entries(cfg, parsed, start, end, stopping)
+    else:
+        events_text, apps_used = _format_events(parsed)
+        prompt = load_prompt("timeline_block.md").format(
+            start_time=_format_window(start), end_time=_format_window(end),
+            capture_count=capture_count, events_text=events_text,
         )
-        text = llm_mod.extract_text(resp).strip()
-        data = json.loads(text) if text else {}
-        raw = data.get("entries") if isinstance(data, dict) else None
-        if isinstance(raw, list):
-            entries = [str(e).strip() for e in raw if str(e).strip()]
-    except content_privacy.PrivacyBlocked:
-        # Do not commit a fallback block or advance the cleanup watermark.
-        raise
-    except json.JSONDecodeError as exc:
-        logger.warning("timeline: malformed JSON from LLM: %s", exc)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("timeline: LLM call failed: %s", exc)
-
-    if not entries:
-        entries = _heuristic_entries(parsed)
+        entries = []
+        try:
+            entries = _timeline_entries(cfg, prompt)
+        except content_privacy.PrivacyBlocked:
+            # Do not commit a fallback block or advance the cleanup watermark.
+            raise
+        except json.JSONDecodeError as exc:
+            logger.warning("timeline: malformed JSON from LLM: %s", exc)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("timeline: LLM call failed: %s", exc)
+        if not entries:
+            entries = _heuristic_entries(parsed)
 
     block = store.TimelineBlock(
         start_time=start,

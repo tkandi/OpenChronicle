@@ -73,3 +73,101 @@ def test_template_uses_wire_tools_and_checks_active_context(isolated, monkeypatc
 def test_llama_route_rejects_inherited_secrets(credential):
     with pytest.raises(llama_cpp.RouteError, match="requires empty"):
         llama_cpp.Route.from_config(_config(**{credential: "unrelated-credential"}).model_for("timeline"))
+
+
+def test_timeline_keeps_sources_when_split_and_llm_drops_links(isolated, monkeypatch):
+    cfg = _config()
+    start = datetime(2026, 12, 8, 13, 0, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    captures = []
+    sent = []
+    for number in range(35):
+        path = isolated / f"capture-{number}.json"
+        body = {"url": f"https://example.invalid/capture/{number}/", "timestamp": start.isoformat(),
+                "window_meta": {"app_name": "Notes", "title": f"Capture {number}"},
+                "focused_element": {"is_editable": True, "role": "AXTextArea", "value": f"Draft {number}"}}
+        path.write_text(json.dumps(body))
+        captures.append(path)
+
+    def convert(_cfg, _stage, *, messages, **_kwargs):
+        prompt = messages[0]["content"]
+        if prompt.count("https://example.invalid/capture/") > 5:
+            raise llama_cpp.InputTooLong
+        sent.append(prompt)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"entries":["[Notes] worked"]}'))])
+
+    monkeypatch.setattr(llm, "call_llm", convert)
+    with fts.cursor() as conn:
+        block = aggregator.produce_block_for_window(
+            cfg, conn, start=start, end=end, capture_index=SimpleNamespace(between=lambda *_: captures),
+        )
+        assert aggregator.produce_block_for_window(
+            cfg, conn, start=start, end=end, capture_index=SimpleNamespace(between=lambda *_: captures),
+        ) is None
+    assert block.capture_count == 35 and len(sent) > 1
+    assert all(f"https://example.invalid/capture/{n}/" in "\n".join(block.entries) for n in range(35))
+
+
+def test_timeline_shutdown_preserves_pending_split_window(isolated, monkeypatch):
+    stopping = Event()
+    start = datetime(2026, 12, 8, 13, 0, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    captures = [isolated / f"capture-{i}.json" for i in range(2)]
+    for i, path in enumerate(captures):
+        path.write_text(json.dumps({"window_meta": {"app_name": "Notes", "title": f"SOURCE_{i}"}}))
+
+    def convert(_cfg, _stage, *, messages, **_kwargs):
+        prompt = messages[0]["content"]
+        if "SOURCE_0" in prompt and "SOURCE_1" in prompt:
+            raise llama_cpp.InputTooLong
+        assert "SOURCE_0" in prompt
+        stopping.set()
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"entries":["[Notes] read"]}'))])
+
+    monkeypatch.setattr(llm, "call_llm", convert)
+    with fts.cursor() as conn:
+        with pytest.raises(llama_cpp.RouteError, match="shutdown requested"):
+            aggregator.produce_block_for_window(
+                _config(), conn, start=start, end=end,
+                capture_index=SimpleNamespace(between=lambda *_: captures), stopping=stopping,
+            )
+        assert not timeline_store.has_window(conn, start, end)
+
+
+def test_repeated_capture_reference_keeps_time_and_full_evidence_in_each_split(tmp_path,monkeypatch):
+    monkeypatch.setenv("OPENCHRONICLE_ROOT",str(tmp_path))
+    paths.ensure_dirs()
+    t=datetime(2026,12,8,19,50,tzinfo=UTC)
+    source=[]
+    for i in range(3):
+        ts=t+timedelta(seconds=2*i)
+        d={"timestamp":ts.isoformat(),"visible_text":"MATCHING_DETAIL",
+           "url":"https://example.invalid/"+("same" if i<2 else "other"),
+           "window_meta":{"app_name":"Notes","title":"Work"},
+           "focused_element":{"role":"AXTextArea","is_editable":True,"value":"完整原文"}}
+        path=tmp_path/f"{i}.json"
+        path.write_text(json.dumps(d,ensure_ascii=False))
+        source.append(path)
+
+    prompts=[]
+    def reply(_cfg,_stage,*,messages,**_kw):
+        text=messages[0]["content"]
+        prompts.append(text)
+        if "[19:50:02]" in text and "[19:50:00]" in text:
+            assert text.count("MATCHING_DETAIL")==2
+            assert "2. [19:50:02] Notes (content identical to snapshot 1)" in text
+            raise llama_cpp.InputTooLong
+        assert "content identical to snapshot" not in text
+        assert "MATCHING_DETAIL" in text
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"entries":["[Notes] worked"]}'))])
+    monkeypatch.setattr(llm,"call_llm",reply)
+    with fts.cursor() as conn:
+        block=aggregator.produce_block_for_window(
+            _config(),conn,start=t,end=t+timedelta(minutes=1),
+            capture_index=SimpleNamespace(between=lambda *_:source),
+        )
+    assert block.capture_count==3 and len(prompts)==3
+    assert "https://example.invalid/same" in "\n".join(block.entries)
+    assert "https://example.invalid/other" in "\n".join(block.entries)
+    assert "完整原文" in "\n".join(block.entries)
+    assert load_prompt("timeline_block.md").index("Authorship guard") < load_prompt("timeline_block.md").index("{start_time}")

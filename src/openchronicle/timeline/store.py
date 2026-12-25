@@ -28,6 +28,10 @@ CREATE TABLE IF NOT EXISTS timeline_blocks (
 );
 CREATE INDEX IF NOT EXISTS idx_tlb_start ON timeline_blocks(start_time);
 CREATE INDEX IF NOT EXISTS idx_tlb_end ON timeline_blocks(end_time);
+CREATE TABLE IF NOT EXISTS timeline_progress (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    scan_end TEXT NOT NULL
+);
 """
 
 
@@ -97,6 +101,17 @@ def get_latest_end(conn: sqlite3.Connection) -> datetime | None:
         return datetime.fromisoformat(row[0])
     except (TypeError, ValueError):
         return None
+
+
+def get_scan_end(conn: sqlite3.Connection) -> datetime | None:
+    row = conn.execute("SELECT scan_end FROM timeline_progress WHERE singleton=1").fetchone()
+    return datetime.fromisoformat(row[0]) if row else None
+
+
+def set_scan_end(conn: sqlite3.Connection, end: datetime) -> None:
+    previous = get_scan_end(conn)
+    if previous is None or end > previous:
+        conn.execute("INSERT INTO timeline_progress VALUES (1,?) ON CONFLICT(singleton) DO UPDATE SET scan_end=excluded.scan_end", (end.isoformat(),))
 
 
 def query_recent(conn: sqlite3.Connection, *, limit: int = 12) -> list[TimelineBlock]:

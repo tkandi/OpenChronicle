@@ -55,6 +55,82 @@ def test_invalid_retention_rejected(value):
         validate_mapping({"capture": {"content_privacy_retention_hours": value}})
 
 
+def test_offline_tick_never_scans_buffer_or_advances_progress(cfg, monkeypatch):
+    def offline(*args):
+        raise content_privacy.PrivacyBlocked("detector_unavailable")
+    monkeypatch.setattr(content_privacy, "_rpc", offline)
+    monkeypatch.setattr(aggregator, "CaptureIndex", lambda: pytest.fail("scanned while offline"))
+    with pytest.raises(content_privacy.PrivacyBlocked):
+        tick._run_once(cfg)
+    with fts.cursor() as conn:
+        assert store.get_scan_end(conn) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("blocked", "delay"), [(False, 0), (True, 120)])
+async def test_timeline_long_success_uses_its_interval_but_blocked_retry_backs_off(
+    cfg, monkeypatch, blocked, delay,
+):
+    clock = iter([0, 75])
+    waits = []
+
+    def run_once(_cfg):
+        if blocked:
+            raise content_privacy.PrivacyBlocked("detector_busy")
+        return 1
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(tick, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(tick, "_run_once", run_once)
+    monkeypatch.setattr(tick.capture_scheduler, "cleanup_buffer", lambda *a, **k: {})
+    monkeypatch.setattr(tick.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await tick.run_forever(cfg)
+    assert waits == [delay]
+
+
+def test_empty_windows_are_checkpointed_with_one_directory_scan(cfg, monkeypatch):
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    monkeypatch.setattr(tick, "_now", lambda: now)
+    calls = []
+    original = Path.iterdir
+    def counted(path):
+        if path == paths.capture_buffer_dir():
+            calls.append(path)
+        return original(path)
+    monkeypatch.setattr(Path, "iterdir", counted)
+    assert tick._run_once(cfg) == 0
+    assert len(calls) == 1
+    with fts.cursor() as conn:
+        assert store.get_scan_end(conn) == now
+    monkeypatch.setattr(aggregator, "produce_block_for_window", lambda *a, **kw: pytest.fail("replayed completed empty window"))
+    assert tick._run_once(cfg) == 0
+
+
+def test_failed_window_keeps_progress_at_last_completed_boundary(cfg, monkeypatch):
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    start = now - timedelta(minutes=3)
+    with privacy_pending._db() as conn, conn:
+        conn.execute("INSERT INTO state VALUES ('recovery_floor',?)", (start.timestamp(),))
+    monkeypatch.setattr(tick, "_now", lambda: now)
+    cfg.timeline.cold_lookback_minutes = 1
+    seen = []
+    def produce(*args, **kwargs):
+        seen.append(kwargs["start"])
+        if len(seen) == 2:
+            raise content_privacy.PrivacyBlocked("inspection_timeout")
+    monkeypatch.setattr(aggregator, "produce_block_for_window", produce)
+    with pytest.raises(content_privacy.PrivacyBlocked):
+        tick._run_once(cfg)
+    expected = start + timedelta(minutes=1)
+    with fts.cursor() as conn:
+        assert store.get_scan_end(conn) == expected
+    assert privacy_pending.stats(cfg)["recovery_floor"] == expected.timestamp()
+
+
 def test_concurrent_enqueue_prevents_recovery_floor_from_being_cleared(cfg):
     start = datetime.now(UTC) - timedelta(minutes=5)
     enqueue(start.timestamp())
@@ -64,6 +140,29 @@ def test_concurrent_enqueue_prevents_recovery_floor_from_being_cleared(cfg):
     privacy_pending.discard("late")  # A concurrent drainer has persisted it.
     privacy_pending.finish_recovery(datetime.now(UTC), generation=generation)
     assert privacy_pending.stats(cfg)["recovery_floor"] == (start-timedelta(minutes=2)).timestamp()
+
+
+def test_capture_index_obeys_half_open_windows_and_timezones(cfg):
+    buf = paths.capture_buffer_dir()
+    for name in ["2026-10-20T12-00-00p08-00.json", "2026-10-20T12-01-00p08-00.json",
+                 "2026-10-20T04-00-30Z.json", "invalid.json"]:
+        (buf/name).write_text("{}")
+    index = aggregator.CaptureIndex()
+    result = index.between(datetime(2026,10,20,4,0,tzinfo=UTC), datetime(2026,10,20,4,1,tzinfo=UTC))
+    assert {p.name for p in result} == {"2026-10-20T12-00-00p08-00.json", "2026-10-20T04-00-30Z.json"}
+
+
+def test_new_live_capture_does_not_starve_historical_recovery(cfg):
+    now = datetime.now(UTC)
+    enqueue((now-timedelta(days=1)).timestamp())
+    generation = privacy_pending.stats(cfg)["generation"]
+    privacy_pending.discard("synthetic")
+    with privacy_pending._db() as conn, conn:
+        privacy_pending._bump(conn, "generation", 1)
+        conn.execute("INSERT INTO enqueues VALUES (?,?)", (generation+1, now.timestamp()))
+    boundary = now - timedelta(minutes=1)
+    privacy_pending.finish_recovery(boundary, generation=generation, complete=False)
+    assert privacy_pending.stats(cfg)["recovery_floor"] == boundary.timestamp()
 
 
 def test_health_notifies_once_for_unchanged_loss_and_tracks_recovery(cfg, monkeypatch):
