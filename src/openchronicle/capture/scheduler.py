@@ -806,7 +806,7 @@ def cleanup_buffer(
     buf = paths.capture_buffer_dir()
     from .. import privacy_pending
     from ..session.store import processing_lock
-    from . import catalog, retention
+    from . import retention
 
     counts = {"deleted": 0, "stripped": 0, "evicted": 0}
     with processing_lock("capture retention"):
@@ -820,6 +820,19 @@ def cleanup_buffer(
         until = datetime.fromisoformat(processed_before_ts).timestamp() if processed_before_ts else None
         queue_state = privacy_pending.stats()
         actions = retention.plan(buf, until, queue_state, cutoff, strip, max_mb * 1024 * 1024)
+        if actions:
+            _apply_retention(actions, queue_state, counts)
+        return counts
+
+
+def _apply_retention(actions, queue_state, counts):
+    from .. import privacy_pending
+    from . import catalog, retention
+
+    with privacy_pending.retention_barrier(queue_state) as unchanged:
+        if not unchanged:
+            retention.block("privacy_changed")
+            return
         with fts_store.cursor() as conn:
             catalog.recover(conn)
             for action in actions:
@@ -832,7 +845,6 @@ def cleanup_buffer(
                 else:
                     catalog.retire(conn, p)
                 counts[action.kind] += 1
-        return counts
 
 
 def _strip_screenshot_inplace(path: Path) -> bool:

@@ -1331,13 +1331,16 @@ def _clean_captures() -> int:
     with processing_lock("capture retention"), fts.cursor() as conn:
         catalog.recover(conn)
         files = list(paths.capture_buffer_dir().glob("*.json"))
-        queue = privacy_pending.saved_stats()
+        queue = privacy_pending.stats()
         if (retention.status().get("blocked") or queue.get("unavailable") or queue.get("count")
                 or queue.get("recovery_floor") is not None or len(files) > retention.MAX_ITEMS
                 or sum(p.stat().st_size for p in files) > retention.MAX_BYTES):
             raise ValueError("Protected capture history requires offline review")
-        for p in files:
-            catalog.retire(conn, p)
+        with privacy_pending.retention_barrier(queue) as unchanged:
+            if not unchanged or not retention.valid_queue(queue):
+                raise ValueError("Privacy queue changed during cleanup")
+            for p in files:
+                catalog.retire(conn, p)
         return len(files)
 
 

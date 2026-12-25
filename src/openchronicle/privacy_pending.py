@@ -217,10 +217,16 @@ def assert_ready_before(end: datetime, *, include_recovery: bool = False):
         raise privacy.PrivacyBlocked("detector_unavailable")
 
 
-def finish_recovery(end: datetime, *, generation: int | None = None, complete: bool = True):
+def finish_recovery(end: datetime, *, generation: int | None = None, complete: bool = True,
+                    start: datetime | None = None):
     with _db() as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
         current = dict(conn.execute("SELECT key,value FROM state"))
+        floor = current.get("recovery_floor")
+        if generation is None or generation > current.get("generation", 0) or floor is None:
+            return
+        if complete and (start is None or start.timestamp() > floor or start >= end):
+            return
         target = end.timestamp()
         if generation is not None and current.get("generation", 0) != generation:
             count, changed_from = conn.execute("SELECT count(*),min(ts) FROM enqueues WHERE generation>?", (generation,)).fetchone()
@@ -286,3 +292,17 @@ def drain(cfg: Any, write: Callable, *, limit: int = 8) -> list:
         return written
     finally:
         os.close(fd)
+
+
+@contextmanager
+def retention_barrier(expected):
+    """Fence the final mutation, not the expensive filesystem planning pass.
+
+    The same immediate transaction is required by enqueue, drain and recovery.
+    Generation catches an enqueue that has already drained again.
+    """
+    with _db() as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        actual = _stats(conn, None)
+        keys = ("count", "oldest", "recovery_floor", "generation", "expired", "evicted")
+        yield not expected.get("unavailable") and all(expected.get(k) == actual.get(k) for k in keys)

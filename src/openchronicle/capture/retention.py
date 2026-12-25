@@ -81,14 +81,40 @@ class Action:
     kind: str
 
 
-def plan(buf, until, queue, delete_before, strip_before, limit):
+def valid_queue(q):
+    if not isinstance(q, dict) or q.get("unavailable"):
+        return False
+    count = q.get("count", 0)
+    if type(count) is not int or count < 0:
+        return False
+    for key in ("oldest", "recovery_floor"):
+        stamp = q.get(key)
+        if stamp is not None and (type(stamp) not in (float, int) or not math.isfinite(stamp) or stamp <= 0):
+            return False
+    if count:
+        return (q.get("oldest") is not None and q.get("recovery_floor") is not None
+                and q["recovery_floor"] <= q["oldest"] and type(q.get("generation")) is int
+                and q["generation"] > 0)
+    return q.get("oldest") is None
+
+
+def block(reason):
+    atomic(_path(), json.dumps(dict(blocked=True, reason=reason, affected=0)).encode())
+
+
+def plan(buf, until, queue, delete_before, strip_before, limit, *, reviewed=False):
     old = status()
+    if not valid_queue(queue):
+        block("invalid_privacy_state")
+        return []
+    if reviewed:
+        old = {}
     if old.get("blocked"):
         return []
     barriers = [queue[k] for k in ("oldest", "recovery_floor") if queue.get(k) is not None]
     barrier = min(barriers, default=None)
     reason = None
-    if (until is None or queue.get("unavailable") or (queue.get("pending") and not barriers)
+    if (until is None
             or not all(math.isfinite(x) for x in [until, *barriers])):
         reason = "unknown_progress"
     elif old.get("barrier") is not None and barrier is None:
@@ -139,7 +165,22 @@ def plan(buf, until, queue, delete_before, strip_before, limit):
             if len(actions) > MAX_ITEMS or affected > MAX_BYTES:
                 reason = "bulk"
                 break
+    if reviewed and reason == "bulk":
+        batch = []
+        used = 0
+        for action in actions.values():
+            if len(batch) >= MAX_ITEMS or used + action.stat.st_size > MAX_BYTES:
+                break
+            batch.append(action)
+            used += action.stat.st_size
+        if not batch:
+            raise ValueError("single item exceeds the reviewed byte limit")
+        block("review_next_batch")
+        return batch
     doc = dict(blocked=bool(reason), reason=reason, affected=len(actions),
                bytes=affected, until=None if reason else until, barrier=None if reason else barrier)
-    atomic(_path(), json.dumps(doc, allow_nan=False).encode())
+    if reviewed and actions:
+        block("review_next_batch")
+    else:
+        atomic(_path(), json.dumps(doc, allow_nan=False).encode())
     return [] if reason else list(actions.values())

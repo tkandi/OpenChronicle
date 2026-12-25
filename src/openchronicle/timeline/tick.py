@@ -93,7 +93,7 @@ def _scan_windows(cfg: Config, stopping: Event | None = None) -> int:
             if cursor > initial_cursor:
                 store.set_scan_end(conn, cursor)
                 if content_privacy.enabled(cfg):
-                    privacy_pending.finish_recovery(cursor, generation=generation,
+                    privacy_pending.finish_recovery(cursor, generation=generation, start=initial_cursor,
                                                     complete=cursor >= current_floor)
         return produced
 
