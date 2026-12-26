@@ -60,7 +60,8 @@ def _stem_to_dt(stem: str) -> datetime | None:
         stem, token = stem.rsplit("~", 1)
         if not re.fullmatch("[a-f0-9]{64}", token):
             return None
-    if len(stem) < 20:
+    if (len(stem) < 20 or stem[10] != "T" or "/" in stem or "\\" in stem
+            or stem[13] != "-" or stem[16] != "-"):
         return None
     try:
         date_part = stem[:10]

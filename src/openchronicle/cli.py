@@ -159,15 +159,32 @@ def _capture_buffer_status() -> dict:
     stats.update(hot=hot, archived=len(archived) if archived is not None else None)
     if not names:
         return dict(count=0, last_file=None, timestamp=None, app=None, **stats)
-    latest = buf / (max(names) + ".json")
-    try:
-        data = json.loads(latest.read_bytes() if latest.exists() else library.original(latest.stem))
-        meta = data.get("window_meta") or {}
-        timestamp = data.get("timestamp")
-        app_name = meta.get("app_name")
-    except (OSError, ValueError, AttributeError):
-        timestamp = latest.stem
-        app_name = None
+    from .timeline.aggregator import _stem_to_dt
+    from .capture import catalog
+    newest = None
+    tied = []
+    for name in names:
+        stamp = _stem_to_dt(name)
+        if stamp is None:
+            continue
+        if newest is None or stamp > newest:
+            newest, tied = stamp, [name]
+        elif stamp == newest:
+            tied.append(name)
+    # Only open the latest instant. Legacy non-timestamp names remain readable
+    # when no timestamped captures exist.
+    candidates = sorted(tied, reverse=True) if tied else [max(names)]
+    timestamp, app_name = candidates[0], None
+    latest = buf / (candidates[0] + ".json")
+    for name in candidates:
+        try:
+            candidate = buf / (name + ".json")
+            data = catalog.read(candidate)
+            app_name = (data.get("window_meta") or {}).get("app_name")
+            timestamp, latest = data["timestamp"], candidate
+            break
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
 
     return {
         **stats,

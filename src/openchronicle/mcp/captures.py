@@ -202,6 +202,7 @@ def read_recent_capture(
                    reverse=target is None)
 
     best: tuple[float, Path, dict[str, Any]] | None = None
+    unavailable = None
 
     for ts, path in stems:
         if target is not None:
@@ -213,8 +214,8 @@ def read_recent_capture(
                 continue
         data = _load_capture(path)
         if data is None:
-            if target == ts and library.active():
-                return _exact(path.stem, app_name, window_title_substring, include_screenshot)
+            if target == ts and unavailable is None and library.active():
+                unavailable = _exact(path.stem, app_name, window_title_substring, False)
             continue
         if not _matches(data, app_name, window_title_substring):
             continue
@@ -224,6 +225,8 @@ def read_recent_capture(
         if best is None or delta < best[0]:
             best = (delta, path, data)
 
+    if unavailable is not None and (best is None or best[0] > 0):
+        return unavailable
     if best is None:
         return None
     _, path, data = best
