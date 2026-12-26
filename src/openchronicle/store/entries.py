@@ -92,14 +92,22 @@ def create_file(
 @contextlib.contextmanager
 def _indexed_write(conn: sqlite3.Connection, path: Path, previous: str | None = None):
     """Roll back both halves of a failed classifier write under the file lock."""
-    conn.execute("SAVEPOINT create_memory_entry")
+    # A top-level SAVEPOINT is deferred. A WAL commit on another connection
+    # between the ID lookup and INSERT then invalidates our read snapshot.
+    # Reserve the writer before publishing any Markdown, inside the file lock.
+    nested = conn.in_transaction
+    conn.execute("SAVEPOINT create_memory_entry" if nested else "BEGIN IMMEDIATE")
     try:
         yield
-        conn.execute("RELEASE create_memory_entry")
+        conn.execute("RELEASE create_memory_entry" if nested else "COMMIT")
     except BaseException:
         try:
-            conn.execute("ROLLBACK TO create_memory_entry")
-            conn.execute("RELEASE create_memory_entry")
+            if conn.in_transaction:
+                if nested:
+                    conn.execute("ROLLBACK TO create_memory_entry")
+                    conn.execute("RELEASE create_memory_entry")
+                else:
+                    conn.rollback()
         finally:
             if previous is None:
                 path.unlink(missing_ok=True)
