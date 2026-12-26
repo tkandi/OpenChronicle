@@ -173,6 +173,9 @@ def availability(stem):
         row = library.record(stem)
         if row is None:
             return "index_only"
+        if (vault := library.reader()) is not None:
+            vault.read(stem)  # only the selected search hits, never a collection scan
+            return "archived"
         obj = library.object_path(paths.root(), stem)
         if obj.is_file() and not obj.is_symlink() and obj.stat().st_size == row[2]:
             return "archived"

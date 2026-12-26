@@ -7,7 +7,8 @@ import shutil
 import sqlite3
 import stat
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from .. import paths
@@ -34,11 +35,54 @@ def _check_file(file: Path):
     return info
 
 
+_VIEW = ContextVar("offline_volumes", default=None)
+
+
+def _loose(root):
+    return os.path.lexists(root / MAP) or os.path.lexists(root / OBJECTS)
+
+
+def reader():
+    view = _VIEW.get()
+    if view is None:
+        return None
+    root, marker, lease = view
+    if not lease or root != paths.root() or _loose(root) or os.path.lexists(root / ".pid"):
+        raise Unavailable("offline volume context changed")
+    try:
+        if _stamp(_check_file(root / ".offline-copy")) != marker:
+            raise Unavailable("stale offline context")
+    except OSError:
+        raise Unavailable("offline acknowledgement lost") from None
+    return lease[0]
+
+
+@contextmanager
+def volume_view(root, vault):
+    """Opt in only for this isolated task. Never auto-discover keys or archives."""
+    from .volumes import Volumes
+
+    if (root != paths.root() or _VIEW.get() is not None or not isinstance(vault, Volumes)
+            or _loose(root) or os.path.lexists(root / ".pid")):
+        raise ValueError("expected independent offline volume view")
+    marker = _stamp(_check_file(cold_root(root) / ".offline-copy"))
+    vault.check()
+    lease = [vault]
+    token = _VIEW.set((root, marker, lease))
+    try:
+        yield vault
+    finally:
+        lease.clear()  # also expire contexts inherited by asynchronous children
+        _VIEW.reset(token)
+
+
 def active():
-    return os.path.lexists(paths.root() / MAP) or os.path.lexists(paths.root() / OBJECTS)
+    return _VIEW.get() is not None or _loose(paths.root())
 
 
 def _db(root, *, create=False):
+    if _VIEW.get() is not None:
+        raise Unavailable("cannot mix archive formats")
     path = root / MAP
     if root.resolve() != root:
         raise Unavailable("unsafe archive root")
@@ -67,6 +111,8 @@ def _db(root, *, create=False):
 
 
 def directory():
+    if (vault := reader()) is not None:
+        return set(vault.records)
     if not active():
         return set()
     try:
@@ -77,6 +123,9 @@ def directory():
 
 
 def record(stem):
+    if (vault := reader()) is not None:
+        entry = vault.records.get(stem)
+        return None if entry is None else entry.row
     if not active():
         return None
     try:
@@ -106,6 +155,8 @@ def _verified(path, stem, row):
 
 
 def original(stem):
+    if (vault := reader()) is not None:
+        return vault.read(stem)
     row = record(stem)
     if row is None:
         raise FileNotFoundError("unknown capture")
@@ -166,6 +217,8 @@ def _publish_original(root, file, info, expected):
 
 def mirror_batch(root: Path, expected: dict[str, str]):
     """Idempotent offline copy. Neither progress nor the privacy barrier is moved."""
+    if _VIEW.get() is not None:
+        raise Unavailable("volume view is read-only")
     if root != paths.root() or not 0 < len(expected) <= MAX_ITEMS:
         raise ValueError("invalid archive batch")
     cold_root(root, "index.db")

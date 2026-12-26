@@ -149,3 +149,94 @@ def test_fast_open_authenticates_selected_frame(ac_root, recovery_set):
     with pytest.raises(library.Unavailable):
         Volumes(src, key)
     assert reopened.read(min(reopened.records)) == values[min(reopened.records)]
+
+
+def _switch_copy(ac_root, monkeypatch):
+    from openchronicle import paths
+
+    root = ac_root.parent / "mixed"
+    root.mkdir(mode=0o700)
+    (root / ".offline-copy").write_bytes(b"isolated-v1\n")
+    monkeypatch.setenv("OPENCHRONICLE_ROOT", str(root))
+    paths.ensure_dirs()
+    return root
+
+
+def test_bound_mixed_consumers_and_recovery(recovery_set, ac_root, monkeypatch):
+    import contextvars
+    from datetime import datetime
+
+    from openchronicle import cli
+    from openchronicle.capture import capacity, catalog
+    from openchronicle.mcp import captures
+    from openchronicle.store import fts
+    from openchronicle.timeline.aggregator import CaptureIndex
+
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    with pytest.raises(ValueError):
+        with library.volume_view(ac_root, vault):
+            pass
+    root = _switch_copy(ac_root, monkeypatch)
+    target = root.parent / "target"
+    target.mkdir(mode=0o700)
+    (target / ".offline-copy").write_bytes(b"isolated-v1\n")
+    latest = scheduler._write_capture({"timestamp": "2026-02-04T00:01:00+08:00"})
+    day = datetime.fromisoformat
+    interval = [day("2026-02-02T00:00:00+00:00"), day("2026-02-03T23:00:00+00:00")]
+    index = CaptureIndex()
+    stem = next(iter(values))
+    with library.volume_view(root, vault):
+        inherited = contextvars.copy_context()
+        with fts.cursor() as db:
+            for k in values:
+                catalog.backfill(db, catalog.locate(k))
+        assert not catalog.locate(stem).exists()
+        assert library.original(stem) == values[stem]
+        assert {p.stem for p in index.between(*interval)} == set(values) | {latest.stem}
+        assert captures.read_recent_capture()["file_stem"] == latest.stem
+        r = captures.read_recent_capture(file_stem=stem, include_screenshot=True)
+        assert r["source"] == "archive" and r["screenshots"][1]["image_base64"] == "B"*2048
+        assert captures.search_captures(query="example")[0]["availability"] == "archived"
+        assert captures.read_recent_capture(at="2026-02-03T10:11:12+08:00")["file_stem"] in values
+        stats = cli._capture_buffer_status()
+        assert stats["count"] == 4 and stats["hot"] == 1 and stats["index_only"] == 0
+        assert capacity.inventory(Event())["archive"] == vault.summary()
+        assert library.restore_batch(root, target, list(values)) == 3
+        assert library.restore_batch(root, target, list(values)) == 0
+        assert {p.stem: p.read_bytes() for p in (target / "capture-buffer").iterdir()} == values
+        with pytest.raises(library.Unavailable):
+            library.mirror_batch(root, {stem: "0"*64})
+        with pytest.raises(ValueError):
+            cli._clean_captures()
+        (folder / "000000.ocv").rename(folder / "disconnected")
+        missing = captures.read_recent_capture(file_stem=stem, include_screenshot=True)
+        assert missing["availability"] == "archive_unavailable" and missing["source"] == "index"
+        assert "screenshot_b64" not in missing and "screenshots" not in missing
+        assert captures.read_recent_capture(file_stem=latest.stem)["file_stem"] == latest.stem
+    assert library.reader() is None and not library.active()
+    assert index.between(*interval) == [latest]
+    with pytest.raises(library.Unavailable):
+        inherited.run(library.reader)
+
+
+def test_prohibit_implicit_activation_and_conflicts(recovery_set, ac_root, monkeypatch):
+    from openchronicle.capture import catalog
+
+    values, key, medium, pin = recovery_set
+    vault = Volumes([(medium, pin)], key)
+    root = _switch_copy(ac_root, monkeypatch)
+    stem = next(iter(values))
+    path = catalog.locate(stem)
+    path.write_bytes(b"divergent")
+    with library.volume_view(root, vault):
+        with pytest.raises(ValueError, match="conflicting"):
+            catalog.read(path)
+        assert library.original(stem) == values[stem]
+        with pytest.raises(ValueError):
+            with library.volume_view(root, vault):
+                pass
+        (root / ".offline-copy").unlink()
+        with pytest.raises(library.Unavailable):
+            library.directory()
+    assert not library.active()

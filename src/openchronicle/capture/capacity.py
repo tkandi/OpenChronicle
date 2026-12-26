@@ -46,6 +46,8 @@ def _archive(stop):
     if not library.active():
         return dict.fromkeys(_ARCHIVE, 0)
     try:
+        if (vault := library.reader()) is not None:
+            return None if stop.is_set() else vault.summary()
         with closing(library._db(paths.root())) as db:
             totals = dict.fromkeys(_ARCHIVE, 0)
             for n, (stem, size, packed) in enumerate(db.execute("SELECT stem,size,packed FROM originals")):

@@ -101,6 +101,7 @@ class CaptureIndex:
         if buf.is_symlink():
             raise ValueError("unsafe capture buffer")
         self.change = buf.stat().st_mtime_ns if buf.exists() else None
+        self.generation = getattr(library.reader(), "revision", None)
         ids = library.directory()
         if self.conn is not None:
             # A missing original must not turn a nonempty window into an empty one.
@@ -114,7 +115,8 @@ class CaptureIndex:
 
     def between(self, start: datetime, end: datetime) -> list[Path]:
         buf = paths.capture_buffer_dir()
-        if self.change != (buf.stat().st_mtime_ns if buf.exists() else None):
+        if (self.change != (buf.stat().st_mtime_ns if buf.exists() else None)
+                or self.generation != getattr(library.reader(), "revision", None)):
             self._refresh()
         return self.files[bisect_left(self.times, start):bisect_left(self.times, end)]
 
