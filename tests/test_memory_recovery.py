@@ -135,3 +135,50 @@ def test_rollback_including_non_classifier_append_on_collision(ac_root, monkeypa
             entries.append_entry(c, name=ALIAS, content="collision", tags=[])
         assert p.read_bytes() == before
         assert fts.get_file(c, NAME).entry_count == 2
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_detached_inode_rechecks_only_a_safe_replacement(ac_root, monkeypatch, replaced):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    seed(ac_root)
+    path = files.memory_path(ALIAS)
+    real = Path.stat
+    reads = []
+
+    def stat_at_swap(self, *args, **kwargs):
+        info = real(self, *args, **kwargs)
+        if self != path:
+            return info
+        reads.append(kwargs.get("follow_symlinks", True))
+        # Lookup started before rename, but this inode was detached by the
+        # time the kernel returned its link count. Never trust that inode.
+        if not replaced or len(reads) == 1 or reads[-1]:
+            return SimpleNamespace(st_mode=info.st_mode, st_nlink=0)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", stat_at_swap)
+        if replaced:
+            assert files.verified_path(path) == path
+            assert reads == [False, False]
+        else:
+            with pytest.raises(ValueError):
+                files.verified_path(path)
+            assert 1 <= len(reads) <= 4
+
+
+def test_fresh_inode_does_not_allow_links_or_directories(ac_root):
+    seed(ac_root)
+    path = files.memory_path(NAME)
+    sibling = path.with_suffix(".link")
+    sibling.symlink_to(path)
+    with pytest.raises(ValueError):
+        files.verified_path(sibling)
+    with pytest.raises(ValueError):
+        files.verified_path(path.parent)
+    twin = path.with_suffix(".hard")
+    os.link(path, twin)
+    for item in (path, twin):
+        with pytest.raises(ValueError):
+            files.verified_path(item)

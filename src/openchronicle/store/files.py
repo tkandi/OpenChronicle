@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import stat
 import tempfile
 import threading
 import unicodedata
@@ -113,9 +114,21 @@ def physical_names(folder: Path) -> dict[str, Path]:
 
 
 def verified_path(path: Path) -> Path:
-    if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
-        raise ValueError("unsafe memory link")
-    return path
+    # Use a single non-following lookup. A reader racing an atomic replace
+    # can observe a just-detached regular inode with zero links on macOS.
+    # Only a fresh, regular single-link result can validate its replacement.
+    for attempt in range(3):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if not attempt:
+                return path  # a new file, still rechecked under the writer lock
+            break
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            break
+        if info.st_nlink == 1:
+            return path
+    raise ValueError("unsafe memory link")
 
 
 def _lock_for(path: Path) -> threading.Lock:
