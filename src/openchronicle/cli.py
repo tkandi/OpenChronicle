@@ -136,6 +136,13 @@ def _capture_buffer_status() -> dict:
             for item in directory:
                 if item.name.endswith(".json") and item.is_file(follow_symlinks=False):
                     names.add(item.name[:-5])
+    from .capture import library
+    hot = len(names)
+    try:
+        archived = library.directory()
+    except library.Unavailable:
+        archived = None
+    names.update(archived or ())
     # One covering-index pass, no history text or per-row file opens.
     try:
         db = paths.index_db()
@@ -145,14 +152,16 @@ def _capture_buffer_status() -> dict:
                 indexed = {row[0] for row in conn.execute("SELECT id FROM captures")}
         else:
             indexed = set()
-        stats = dict(indexed=len(indexed), index_only=len(indexed - names), unindexed=len(names - indexed))
+        stats = dict(indexed=len(indexed), index_only=len(indexed - names) if archived is not None else None,
+                     unindexed=len(names - indexed))
     except (OSError, sqlite3.Error):
         stats = dict(indexed=None, index_only=None, unindexed=None)
+    stats.update(hot=hot, archived=len(archived) if archived is not None else None)
     if not names:
         return dict(count=0, last_file=None, timestamp=None, app=None, **stats)
     latest = buf / (max(names) + ".json")
     try:
-        data = json.loads(latest.read_bytes())
+        data = json.loads(latest.read_bytes() if latest.exists() else library.original(latest.stem))
         meta = data.get("window_meta") or {}
         timestamp = data.get("timestamp")
         app_name = meta.get("app_name")
@@ -332,7 +341,7 @@ def _status_payload(
             "file": capture_buffer["last_file"],
         },
         "buffer": {
-            **{k: capture_buffer.get(k) for k in ("indexed", "index_only", "unindexed")},
+            **{k: capture_buffer.get(k) for k in ("indexed", "index_only", "unindexed", "hot", "archived")},
             "count": capture_buffer["count"],
             "last_file": capture_buffer["last_file"],
         },
@@ -1183,7 +1192,8 @@ def rebuild_captures_index() -> None:
     indexed = skipped = 0
     with processing_lock("capture retention"), fts.cursor() as conn:
         catalog.recover(conn)
-        files = list(buf.glob("*.json"))
+        from .capture import library
+        files = library.sources()
         ids = {p.stem for p in files}
         gaps = sum(row[0] not in ids for row in conn.execute("SELECT id FROM captures"))
         for p in files:
@@ -1342,6 +1352,9 @@ def _clean_captures() -> int:
     from . import privacy_pending
     with processing_lock("capture retention"), fts.cursor() as conn:
         catalog.recover(conn)
+        from .capture import library
+        if library.active():
+            raise ValueError("Protected local archive")
         files = list(paths.capture_buffer_dir().glob("*.json"))
         queue = privacy_pending.stats()
         from .capture.generation import MARK

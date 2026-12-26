@@ -56,6 +56,9 @@ def recover(conn):
 
 def retire(conn, path):
     """Never infer deletion just because an index row lacks a source file."""
+    from . import library
+    if library.active():
+        raise ValueError("protected local archive")
     if conn.in_transaction or locate(path.stem) != path or _hidden(path).exists() or _hidden(path).is_symlink():
         raise ValueError("unsafe capture retirement")
     conn.execute("INSERT INTO capture_retirements VALUES(?,0)", (path.stem,))
@@ -89,7 +92,17 @@ def read(path):
 
     if locate(path.stem) != path:
         raise ValueError("capture outside buffer")
-    data = json.loads(path.read_bytes())
+    from . import library
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raw = library.original(path.stem)
+    else:
+        if library.active():
+            row = library.record(path.stem)
+            if row is not None and hashlib.sha256(raw).hexdigest() != row[0]:
+                raise ValueError("conflicting original")
+    data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("invalid capture")
     expected = _stem_to_dt(path.stem)
@@ -135,7 +148,9 @@ def inventory(root):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("""CREATE TABLE IF NOT EXISTS capture_gaps(
                      id TEXT PRIMARY KEY, evidence_digest TEXT NOT NULL)""")
+        from . import library
         ids = {p.stem for p in paths.capture_buffer_dir().glob("*.json") if locate(p.stem).is_file()}
+        ids.update(library.directory())
         indexed = {r[0] for r in conn.execute("SELECT id FROM captures")}
         for key in sorted(indexed - ids):
             row = conn.execute("""SELECT id,timestamp,app_name,bundle_id,window_title,focused_role,

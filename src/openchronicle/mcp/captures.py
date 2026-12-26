@@ -1,6 +1,6 @@
 """Read-side helper for ``read_recent_capture``.
 
-Reads JSON files straight out of ``~/.openchronicle/capture-buffer/`` and
+Reads capture originals by logical identity across the buffer and local archive and
 returns the closest match to an optional timestamp with optional app / title
 filters. Filenames are ISO timestamps (``:`` → ``-``, ``+`` → ``p``,
 ``-`` → ``m`` in the offset), which is enough to pre-filter by name before
@@ -17,6 +17,7 @@ from typing import Any
 
 from .. import content_privacy, paths
 from ..store import fts as fts_store
+from ..capture import library
 
 
 def _parse_stem(stem: str) -> datetime | None:
@@ -85,7 +86,7 @@ def _format_response(
         isinstance(item, dict) and item.get("image_base64") for item in shots))
     out: dict[str, Any] = {
         "file_stem": path.stem, "availability": "stripped" if stripped else "available",
-        "source": "buffer", "screenshot_available": available,
+        "source": "buffer" if path.is_file() else "archive", "screenshot_available": available,
         "timestamp": data.get("timestamp"),
         "file": path.name,
         "app_name": meta.get("app_name"),
@@ -137,6 +138,8 @@ def _exact(stem, app_name, window_title_substring, include_screenshot):
             if not row:
                 return None
             status = "index_only" if isinstance(exc, FileNotFoundError) else "unverified"
+            if isinstance(exc, library.Unavailable):
+                status = "archive_unavailable"
             data = {"window_meta": {"app_name": row["app_name"], "title": row["window_title"]}}
             if not _matches(data, app_name, window_title_substring):
                 return None
@@ -152,7 +155,17 @@ def _exact(stem, app_name, window_title_substring, include_screenshot):
 def availability(stem):
     from ..capture.catalog import locate
     try:
-        return "file_present" if locate(stem).is_file() else "index_only"
+        if locate(stem).is_file():
+            return "file_present"
+        row = library.record(stem)
+        if row is None:
+            return "index_only"
+        obj = library.object_path(paths.root(), stem)
+        if obj.is_file() and not obj.is_symlink() and obj.stat().st_size == row[2]:
+            return "archived"
+        return "archive_unavailable"
+    except library.Unavailable:
+        return "archive_unavailable"
     except (OSError, ValueError):
         return "unverified"
 
@@ -160,7 +173,7 @@ def availability(stem):
 def _index_info(stem):
     status = availability(stem)
     return {"availability": status, "source": "index",
-            "screenshot_available": None if status == "file_present" else False}
+            "screenshot_available": None if status in ("file_present", "archived") else False}
 
 
 def read_recent_capture(
@@ -180,25 +193,17 @@ def read_recent_capture(
     """
     if file_stem is not None:
         return _exact(file_stem, app_name, window_title_substring, include_screenshot)
-    buf = paths.capture_buffer_dir()
-    if not buf.exists():
-        return None
 
     target: datetime | None = _parse_at(at) if at else None
 
-    # Filenames sort lexicographically by wall-clock time; pre-filter by name
-    # range so we don't open hundreds of JSONs we don't need.
-    stems = sorted(
-        (p for p in buf.iterdir() if p.is_file() and p.suffix == ".json"),
-        reverse=target is None,  # newest-first when no anchor time
-    )
+    # Sort by real instants across offsets. Never scan the maintenance archive.
+    stems = sorted(((stamp, p) for p in library.sources()
+                    if (stamp := _parse_stem(p.stem)) is not None),
+                   reverse=target is None)
 
     best: tuple[float, Path, dict[str, Any]] | None = None
 
-    for path in stems:
-        ts = _parse_stem(path.stem)
-        if ts is None:
-            continue
+    for ts, path in stems:
         if target is not None:
             delta = abs((ts - target).total_seconds())
             if delta > max_age_minutes * 60:
@@ -208,6 +213,8 @@ def read_recent_capture(
                 continue
         data = _load_capture(path)
         if data is None:
+            if target == ts and library.active():
+                return _exact(path.stem, app_name, window_title_substring, include_screenshot)
             continue
         if not _matches(data, app_name, window_title_substring):
             continue

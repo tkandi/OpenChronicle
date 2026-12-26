@@ -24,6 +24,9 @@ def _private(folder):
 
 
 def _bound(root):
+    from . import library
+    if library.active():
+        raise ValueError("restore full legacy layout before retention review")
     root = cold_root(root, "index.db", "private/content-privacy/pending.sqlite3")
     if paths.root() != root or not paths.capture_buffer_dir().is_dir() or paths.capture_buffer_dir().is_symlink():
         raise ValueError("expected an isolated capture root")

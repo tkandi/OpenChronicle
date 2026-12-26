@@ -420,7 +420,7 @@ def _write_capture(out: dict[str, Any]) -> Path:
     from .. import content_privacy
     out = content_privacy.sanitize_capture(out, None)
     from ..session.store import processing_lock
-    from . import catalog
+    from . import catalog, library
     import sqlite3
     with processing_lock("capture retention"):
         stem = _safe_filename(out["timestamp"])
@@ -433,14 +433,30 @@ def _write_capture(out: dict[str, Any]) -> Path:
             # Never overwrite evidence while FTS is unavailable. A deterministic
             # collision spelling keeps the capture eligible for later backfill.
             indexed = True
-        if not indexed and not path.exists():
-            return _persist(path, out)
-        if path.exists() and catalog.read(path) == out:
-            _index_capture(path.stem, out)
-            return path
+        try:
+            present = path.exists() or library.record(path.stem) is not None
+            if not indexed and not present:
+                return _persist(path, out)
+            if present and catalog.read(path) == out:
+                _index_capture(path.stem, out)
+                return path
+        except library.Unavailable:
+            # Keep collecting even while the cold directory is offline.
+            pass
         suffix = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
         path = catalog.locate(stem + "~" + suffix)
-        if not path.exists():
+        try:
+            stored = path.exists() or library.record(path.stem) is not None
+        except library.Unavailable:
+            stored = path.exists()
+        if not stored:
+            try:
+                with fts_store.cursor() as conn:
+                    if conn.execute("SELECT 1 FROM captures WHERE id=?", (path.stem,)).fetchone():
+                        raise ValueError("protected index-only capture")
+            except sqlite3.Error:
+                # Still preserve the deterministic, exclusive file for backfill.
+                pass
             return _persist(path, out)
         if catalog.read(path) == out:
             _index_capture(path.stem, out)
@@ -811,7 +827,8 @@ def cleanup_buffer(
     counts = {"deleted": 0, "stripped": 0, "evicted": 0}
     with processing_lock("capture retention"):
         from .generation import MARK
-        if os.path.lexists(paths.root() / MARK):
+        from . import library
+        if library.active() or os.path.lexists(paths.root() / MARK):
             return counts
         if buf.is_symlink() or not buf.is_dir() or retention_hours <= 0:
             return counts

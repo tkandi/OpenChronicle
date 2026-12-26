@@ -605,9 +605,10 @@ def _sanitize_payload(payload: Any, cfg: Any, *, _local_only: bool) -> Any:
             if not isinstance(value, str):
                 return False
             if key == "source":
-                return value in ("index", "buffer")
+                return value in ("index", "buffer", "archive")
             if key == "availability":
-                return value in ("available", "file_present", "index_only", "stripped", "unverified")
+                return value in ("available", "file_present", "index_only", "stripped", "unverified",
+                                 "archived", "archive_unavailable")
             if key == "file_stem":
                 return bool(re.fullmatch(
                     r"\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d{1,6})?(?:[pm-]\d{2}-\d{2}|Z)(?:~[a-f0-9]{64})?",

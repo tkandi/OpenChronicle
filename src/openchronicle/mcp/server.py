@@ -313,7 +313,7 @@ If OpenChronicle returns little, conflicting, or inconclusive information:
 - ask a focused follow-up question only after checking
 - do not overclaim certainty
 
-Raw captures have bounded retention: older on-screen content is dropped from the S1 buffer. If `search_captures` or `read_recent_capture` returns nothing for something the user did a while ago, that only means the raw capture has aged out — the event may still be summarized in compressed memory. Fall back to `search` / `recent_activity` before concluding it didn't happen.
+An empty result cannot establish that an event never happened. Keep exact IDs when a capture is archived. For index-only, unverified or unavailable originals, describe the limitation and never substitute a nearby image. Also check `search` and `recent_activity` for summaries.
 """
 
 
