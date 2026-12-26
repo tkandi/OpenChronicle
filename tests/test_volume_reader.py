@@ -256,3 +256,42 @@ def test_checkpoint_shadow_compares_real_bytes(recovery_set, ac_root):
     os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))
     with pytest.raises(ValueError, match="shadow mismatch"):
         hot_window.compare(vault, parts, values, Event())
+
+
+def test_resumable_comparison_on_pressure_and_interruption(recovery_set, ac_root, monkeypatch):
+    from openchronicle.capture import catalog, hot_window, shadow
+    from types import SimpleNamespace
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    items = {k: hot_window.Original(hashlib.sha256(raw).hexdigest(), len(raw),
+                                    catalog.locate(k).stat().st_mtime_ns) for k, raw in values.items()}
+    monkeypatch.setattr(os, "getloadavg", lambda: (0,), raising=False)
+    monkeypatch.setattr(library, "MAX_ITEMS", 1)
+    monkeypatch.setattr(offline, "_INTERVAL", 0)
+    monkeypatch.setattr(shadow.shutil, "disk_usage", lambda _: SimpleNamespace(free=120 << 30))
+    stop = Event()
+
+    def run(busy=False, daily=1, batches=None):
+        return shadow.run(ac_root, vault, items, items, stop, daily_high=daily << 30,
+                          staging=1 << 30, other=2 << 30, busy=lambda: busy,
+                          max_batches=batches)
+
+    assert run(busy=True)["state"] == "busy"
+    assert run(daily=3)["state"] == "space"
+    assert run(batches=1)["checked"] == 1
+    stop.set()
+    assert run()["remaining"] == 2
+    stop.clear()
+    with monkeypatch.context() as scope:
+        def full(*args):
+            raise OSError("full")
+        scope.setattr(shadow.retention, "atomic", full)
+        with pytest.raises(OSError):
+            run()
+    result = run()
+    assert result["checked"] == 3 and result["newly_checked"] == 2
+    assert run()["newly_checked"] == 0
+    source = catalog.locate(next(iter(values)))
+    source.write_bytes(b"broken")
+    with pytest.raises(ValueError):
+        run()
