@@ -13,15 +13,24 @@ _TAIL = b'{"_openchronicle_primary_v1": "'
 
 
 def encode(data: dict) -> bytes:
+    return measured(data)[0]
+
+
+def measured(data: dict) -> tuple[bytes, int]:
     shots = data.get("screenshots")
     first = data.get("screenshot")
     if (isinstance(shots, list) and shots and shots[0] is first and isinstance(first, dict)
-            and next(reversed(data)) == "screenshot" and not data.get("screenshot_stripped")
+            and list(data)[-2:] == ["screenshots", "screenshot"] and not data.get("screenshot_stripped")
             and isinstance(first.get("image_base64"), str) and len(first["image_base64"]) >= 1024):
         # Same serialization options and field order as the legacy writer.
-        prefix = json.dumps({**data, "screenshot": None}, ensure_ascii=False)[:-5].encode()
-        return prefix + _TAIL + hashlib.sha256(prefix).hexdigest().encode() + b'"}}'
-    return json.dumps(data, ensure_ascii=False).encode()
+        body = {k: v for k, v in data.items() if k not in ("screenshot", "screenshots")}
+        head = json.dumps(body, ensure_ascii=False)[:-1].encode()
+        images = [json.dumps(s, ensure_ascii=False).encode() for s in shots]
+        prefix = (head + (b", " if body else b"") + b'"screenshots": [' + b", ".join(images)
+                  + b'], "screenshot": ')
+        ref = _TAIL + hashlib.sha256(prefix).hexdigest().encode() + b'"}}'
+        return prefix + ref, len(images[0]) + 1 - len(ref)
+    return json.dumps(data, ensure_ascii=False).encode(), 0
 
 
 def decode(raw: bytes) -> dict:

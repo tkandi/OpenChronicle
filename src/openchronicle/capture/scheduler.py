@@ -471,7 +471,8 @@ def _persist(path: Path, out: dict[str, Any]) -> Path:
     tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(wire.encode(out))
+            encoded, saved = wire.measured(out)
+            stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
         catalog.publish_new(tmp, path)
@@ -479,6 +480,8 @@ def _persist(path: Path, out: dict[str, Any]) -> Path:
         tmp.unlink(missing_ok=True)
     catalog._sync(path.parent)
     _index_capture(path.stem, out)
+    from . import capacity
+    capacity.note_write(len(encoded), saved)
     meta = out.get("window_meta") or {}
     logger.info(
         "capture ok: %s trigger=%s app=%r title=%r ax=%s screenshot=%s",

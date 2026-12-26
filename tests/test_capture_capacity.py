@@ -51,3 +51,44 @@ def test_sample_error_keeps_scheduler_running(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(capacity.run_forever())
     assert len(calls) == 2 and calls[0].is_set()
+
+
+def test_forecast_and_explicit_unknowns(ac_root, monkeypatch):
+    import time
+
+    monkeypatch.setattr(capacity.shutil, "disk_usage", lambda _: SimpleNamespace(free=160*2**30))
+    monkeypatch.setattr(os, "getloadavg", lambda: (0, 0, 0), raising=False)
+    (ac_root / ".retention-guard.json").write_text('{"blocked":true,"reason":"sensitive"}')
+    path = paths.capture_buffer_dir() / "sample.json"
+    path.write_bytes(b"1"*700)
+    capacity.sample(Event())
+    view = capacity.latest()
+    assert view["forecast"]["30"]["added"] == 3000
+    assert view["forecast"]["60"]["free"] == 160*2**30 - 6000
+    assert view["forecast"]["90"]["added"] == 9000
+    assert view["guard"] and view["guard_reason"] is None and view["verification"] is None
+    assert view["writes"] is None
+    assert "sensitive" not in json.dumps(view)
+    report = paths.runtime_dir() / "archive-verification.json"
+    report.write_text(json.dumps(dict(requested=3, checked=1, remaining=2, verified_at=int(time.time()))))
+    assert capacity.latest()["verification"]["remaining"] == 2
+    report.write_text("{}")
+    assert capacity.latest()["verification"] is None
+    (ac_root / "capture-archive").mkdir()
+    assert capacity._archive(Event()) is None
+
+
+def test_only_post_publish_savings_are_counted(ac_root, monkeypatch):
+    from openchronicle.capture import scheduler, wire
+
+    monkeypatch.setattr(capacity, "_STARTED", 1)
+    monkeypatch.setattr(capacity, "_TOTALS", dict.fromkeys(capacity._WRITE, 0))
+    pic = {"image_base64": "A"*4096}
+    data = {"timestamp": "2026-12-03T00:00:01+00:00", "screenshots": [pic], "screenshot": pic}
+    p = scheduler._write_capture(data)
+    assert scheduler._write_capture(data) == p
+    capacity.sample(Event())
+    report = capacity.latest()["writes"]
+    assert report["records"] == 1
+    assert report["stored_bytes"] == p.stat().st_size
+    assert report["saved_bytes"] + report["stored_bytes"] == len(wire.legacy(p.read_bytes()))

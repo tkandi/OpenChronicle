@@ -526,6 +526,18 @@ def status(
                       f"{buffer['hot']} hot, {buffer['archived']} archived (may overlap)")
     if capacity := payload.get("capacity"):
         table.add_row("Free space", f"{capacity['free']/1024**3:.1f} GiB ({capacity['level']})")
+        if forecast := capacity.get("forecast"):
+            table.add_row("Projected free (30/60/90 days)",
+                          " / ".join(f"{forecast[k]['free']/1024**3:.1f}" for k in ("30","60","90")) + " GiB")
+        if capacity.get("guard"):
+            table.add_row("Retention hold", capacity.get("guard_reason") or "unknown")
+        if totals := capacity.get("archive"):
+            table.add_row("Archive check", f"{totals['archived']} tracked, "
+                          f"{totals['missing_or_wrong_size']} missing or wrong size")
+        if progress := capacity.get("verification"):
+            table.add_row("Last verification", f"{progress['checked']} checked, {progress['remaining']} pending")
+        if writes := capacity.get("writes"):
+            table.add_row("New writes", f"{writes['records']} files, {writes['saved_bytes']} duplicate bytes avoided")
     table.add_row("Capture index", "unavailable" if buffer.get("index_only") is None else
                   f"{buffer['indexed']} indexed, {buffer['index_only']} index-only, {buffer['unindexed']} file-only")
 

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -46,12 +47,19 @@ def schedule(root, manifest, stop):
     _bound(root)
     entries = ((key, library._check_file(catalog.locate(key)).st_size) for key in sorted(manifest))
     added = checked = 0
+    runtime = paths.runtime_dir()
+    if runtime.is_symlink():
+        raise ValueError("unsafe runtime directory")
+    runtime.mkdir(exist_ok=True, mode=0o700)
     for keys in batches(entries):
         if (stop.wait(_INTERVAL) or shutil.disk_usage(root).free < 100 * 1024**3
                 or (hasattr(os, "getloadavg") and os.getloadavg()[0] > (os.cpu_count() or 1))):
             break
         added += library.mirror_batch(root, {k: manifest[k] for k in keys})
         checked += len(keys)
+        report = dict(checked=checked, requested=len(manifest), remaining=len(manifest)-checked,
+                      verified_at=int(time.time()))
+        retention.atomic(runtime / "archive-verification.json", json.dumps(report).encode())
     return dict(added=added, checked=checked, remaining=len(manifest)-checked)
 
 
