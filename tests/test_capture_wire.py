@@ -63,3 +63,31 @@ def test_nonaliased_records_preserve_exact_legacy_layout():
     assert wire.encode(data) == wire.legacy(raw) == raw
     assert wire.decode(raw) == data
     assert wire.legacy(b'{"a": 0,"a": 1}\n') == b'{"a": 0,"a": 1}\n'
+
+
+def test_publish_refuses_racing_destination(tmp_path):
+    src = tmp_path / "ready"
+    dest = tmp_path / "new"
+    src.write_bytes(b"source")
+    dest.write_bytes(b"newer")
+    with pytest.raises(FileExistsError):
+        catalog.publish_new(src, dest)
+    assert src.read_bytes() == b"source" and dest.read_bytes() == b"newer"
+    published = tmp_path / "free"
+    catalog.publish_new(src, published)
+    assert not src.exists()
+    assert published.stat().st_nlink == 1 and published.read_bytes() == b"source"
+
+
+def test_failure_at_publish_keeps_old_file_and_allows_retry(ac_root, monkeypatch):
+    data = fixture()
+
+    def fail(*args):
+        raise OSError("injected")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(catalog, "publish_new", fail)
+        with pytest.raises(OSError):
+            scheduler._write_capture(data)
+    assert not list((ac_root / "capture-buffer").iterdir())
+    assert catalog.read(scheduler._write_capture(data)) == data

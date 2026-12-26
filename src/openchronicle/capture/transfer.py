@@ -86,7 +86,7 @@ def export_volume(root: Path, stems: list[str], output: Path, key: bytes):
             os.fsync(stream.fileno())
         with open(tmp, "rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        os.link(tmp, output)
+        catalog.publish_new(tmp, output)
     finally:
         Path(tmp).unlink(missing_ok=True)
     catalog._sync(output.parent)

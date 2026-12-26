@@ -25,6 +25,24 @@ def _hidden(path):
     return path.parent / (".retiring-" + hashlib.sha256(path.name.encode()).hexdigest())
 
 
+def publish_new(source, destination):
+    """Publish without overwriting, or leaving two names after a macOS crash."""
+    import sys
+    if sys.platform == "darwin":
+        import ctypes
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(os.fsencode(source), os.fsencode(destination), 4):  # RENAME_EXCL
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    elif os.name == "nt":
+        os.rename(source, destination)  # Win32 refuses existing destinations
+    else:
+        os.link(source, destination)
+        os.unlink(source)
+
+
 def _sync(folder):
     fd = os.open(folder, os.O_RDONLY)
     try:

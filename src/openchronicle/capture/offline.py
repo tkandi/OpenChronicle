@@ -114,7 +114,7 @@ def rehearse(root: Path, approved, *, undo=False):
             for source, dest, stamp in plan:
                 if os.path.lexists(dest) or library._stamp(library._check_file(source)) != stamp:
                     raise ValueError("changed handoff plan")
-                source.rename(dest)
+                catalog.publish_new(source, dest)
                 changed += 1
                 catalog._sync(dest.parent)
                 catalog._sync(source.parent)
@@ -123,7 +123,7 @@ def rehearse(root: Path, approved, *, undo=False):
         except BaseException:
             for source, dest, _ in reversed(plan[:changed]):
                 if not os.path.lexists(source):
-                    dest.rename(source)
+                    catalog.publish_new(dest, source)
                     catalog._sync(source.parent)
                     catalog._sync(dest.parent)
             raise
@@ -191,8 +191,7 @@ def restore_set(medium, destination, key, expected, *, legacy=False):
                         raise ValueError("insufficient recovery space")
                     library._publish(out / file.name, expanded, file.stat().st_mtime_ns)
                 else:
-                    os.link(file, out / file.name)
-                    file.unlink()
+                    catalog.publish_new(file, out / file.name)
             if got != count or _set_digest(records) != checksum:
                 raise ValueError("wrong restored volume")
             total += count

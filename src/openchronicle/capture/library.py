@@ -138,7 +138,7 @@ def _publish(path, data, modified=None):
             if modified is not None:
                 os.utime(stream.fileno(), ns=(modified, modified))
             os.fsync(stream.fileno())
-        os.link(tmp, path)
+        catalog.publish_new(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
     catalog._sync(path.parent)

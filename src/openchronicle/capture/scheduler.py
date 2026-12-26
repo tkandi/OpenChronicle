@@ -465,18 +465,18 @@ def _write_capture(out: dict[str, Any]) -> Path:
 
 
 def _persist(path: Path, out: dict[str, Any]) -> Path:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    from . import catalog, wire
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix=".writing-", dir=path.parent)
+    tmp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
-            from . import wire
             stream.write(wire.encode(out))
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(tmp, path)
+        catalog.publish_new(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-    from . import catalog
     catalog._sync(path.parent)
     _index_capture(path.stem, out)
     meta = out.get("window_meta") or {}
