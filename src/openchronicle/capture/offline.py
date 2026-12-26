@@ -86,6 +86,8 @@ def rehearse(root: Path, approved, *, undo=False):
     of the hot file. The same digest allow-list supports resume or reversal.
     """
     _bound(root)
+    if library.reader() is not None:
+        raise ValueError("logical handoff only for encrypted volumes")
     if not 0 < len(approved) <= library.MAX_ITEMS:
         raise ValueError("invalid handoff batch")
     parked = root / ".parked-originals"

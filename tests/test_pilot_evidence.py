@@ -79,3 +79,108 @@ def test_missing_protection_and_outstanding_wal(ac_root):
     (ac_root / evidence.HOLD).unlink()
     with pytest.raises((OSError, ValueError)):
         evidence.checkpoint(ac_root, {NAME}, queue_digest=pin, now=WHEN)
+
+
+@pytest.fixture
+def pilot(ac_root, monkeypatch):
+    import os
+    import time
+    from threading import Event
+    from types import SimpleNamespace
+    from openchronicle.capture import (library, offline, rollout_review, volume_index,
+                                       volume_pilot, volumes)
+
+    monkeypatch.setattr(library, "RESERVE", 0)
+    monkeypatch.setattr(volume_pilot.shutil, "disk_usage", lambda _: SimpleNamespace(free=150 << 30))
+    pin = prepare(ac_root)
+    now = int(time.time()) + 32*86400
+    donor = ac_root.parent / "donor"
+    ac_root.parent.chmod(0o700)
+    donor.mkdir(mode=0o700)
+    (donor / ".offline-copy").write_bytes(b"isolated-v1\n")
+    (donor / "index.db").touch()
+    (donor / "capture-buffer").mkdir()
+    data = ('{"timestamp":"' + STAMP + '","visible_text":"alpha"}').encode()
+    batch = {NAME: hashlib.sha256(data).hexdigest()}
+    for folder in [donor, ac_root]:
+        (folder / "capture-buffer" / (NAME + ".json")).write_bytes(data)
+    key = os.urandom(32)
+    medium = donor.parent / "medium"
+    with monkeypatch.context() as ctx:
+        ctx.setenv("OPENCHRONICLE_ROOT", str(donor))
+        library.mirror_batch(donor, batch)
+        version = offline.export_set(donor, medium, key)
+    vault = volumes.Volumes([(medium, version)], key)
+    volume_index.publish(ac_root, vault)
+    trace = rollout_review.review([
+        rollout_review.Window(t, 1, 1, 1, 100, 150 << 30, True, True, True)
+        for t in range(now-3*86400+300, now+1, 300)], start=now-3*86400, now=now,
+        capture_ms=1, search_ms=1)
+    options = dict(queue_digest=pin, now=now, trace=trace, daily_high=2 << 30, staging=1 << 20,
+                   other=3 << 30, busy=lambda: False, stop=Event())
+    return volume_pilot, vault, batch, options, medium
+
+
+def test_selector_idempotence_restart_and_keyless_rollback(ac_root, pilot):
+    from openchronicle.capture import catalog, library, offline
+
+    switch, vault, batch, options, medium = pilot
+    path = catalog.locate(NAME)
+    raw = path.read_bytes()
+    digest, n = switch.activate(ac_root, vault, batch, **options)
+    assert n == 1 and switch.activate(ac_root, vault, batch, **options) == (digest, 0)
+    added = path.parent / "increment.json"
+    added.write_bytes(b"new")
+    with switch.selected(ac_root, vault, batch, queue_digest=options["queue_digest"],
+                         now=options["now"], receipt=digest):
+        assert library.prefers_volume(NAME) and catalog.read(path)["visible_text"] == "alpha"
+        with pytest.raises(ValueError):
+            offline.rehearse(ac_root, batch)
+        (medium / "000000.ocv").rename(medium / "removed")
+        with pytest.raises(library.Unavailable):
+            catalog.read(path)  # a hot copy must not mask a failed verification
+    with pytest.raises(ValueError):
+        switch.withdraw(ac_root, "wrong")
+    assert switch.withdraw(ac_root, digest) and not switch.withdraw(ac_root, digest)
+    assert not library.active() and path.read_bytes() == raw and added.read_bytes() == b"new"
+    assert catalog.read(path)["visible_text"] == "alpha"
+
+
+@pytest.mark.parametrize("fault", ["short", "recent", "busy", "space", "interrupt",
+                                  "new_pending", "drained", "postcommit"])
+def test_no_unsafe_switch(ac_root, pilot, monkeypatch, fault):
+    from dataclasses import replace
+    from openchronicle.capture import catalog, hot_window, retention
+
+    switch, vault, batch, options, medium = pilot
+    raw = catalog.locate(NAME).read_bytes()
+    if fault == "short":
+        options["trace"] = replace(options["trace"], shadow=False)
+    elif fault == "recent":
+        options["now"] -= 30*86400
+    elif fault == "busy":
+        options["busy"] = lambda: True
+    elif fault == "space":
+        options["staging"] = 80 << 30
+    elif fault == "interrupt":
+        options["stop"].set()
+    elif fault == "postcommit":
+        original = retention.atomic
+        def after(path, data):
+            original(path, data)
+            if data != switch._LEGACY:
+                execute(ac_root / evidence.QUEUE, "UPDATE jobs SET attempts=attempts+1")
+        monkeypatch.setattr(retention, "atomic", after)
+    else:
+        compare = hot_window.compare
+        def race(*args):
+            result = compare(*args)
+            change = ("INSERT INTO pending VALUES(1)" if fault == "new_pending"
+                      else "UPDATE state SET value=2 WHERE key='generation'")
+            execute(ac_root / evidence.PENDING, change)
+            return result
+        monkeypatch.setattr(hot_window, "compare", race)
+    with pytest.raises((ValueError, InterruptedError)):
+        switch.activate(ac_root, vault, batch, **options)
+    assert switch._read(switch._slot(ac_root)) == switch._LEGACY
+    assert catalog.locate(NAME).read_bytes() == raw

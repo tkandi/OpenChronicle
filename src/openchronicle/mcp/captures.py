@@ -86,7 +86,8 @@ def _format_response(
         isinstance(item, dict) and item.get("image_base64") for item in shots))
     out: dict[str, Any] = {
         "file_stem": path.stem, "availability": "stripped" if stripped else "available",
-        "source": "buffer" if path.is_file() else "archive", "screenshot_available": available,
+        "source": "buffer" if path.is_file() and not library.prefers_volume(path.stem) else "archive",
+        "screenshot_available": available,
         "timestamp": data.get("timestamp"),
         "file": path.name,
         "app_name": meta.get("app_name"),
@@ -168,7 +169,7 @@ def _exact(stem, app_name, window_title_substring, include_screenshot):
 def availability(stem):
     from ..capture.catalog import locate
     try:
-        if locate(stem).is_file():
+        if locate(stem).is_file() and not library.prefers_volume(stem):
             return "file_present"
         row = library.record(stem)
         if row is None:

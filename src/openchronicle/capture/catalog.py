@@ -120,6 +120,8 @@ def read(path):
             row = library.record(path.stem)
             if row is not None and hashlib.sha256(raw).hexdigest() != row[0]:
                 raise ValueError("conflicting original")
+            if library.prefers_volume(path.stem):
+                raw = library.original(path.stem)
     from . import wire
     data = wire.decode(raw)
     expected = _stem_to_dt(path.stem)

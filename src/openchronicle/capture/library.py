@@ -38,6 +38,13 @@ def _check_file(file: Path):
 _VIEW = ContextVar("offline_volumes", default=None)
 
 
+_PREFERRED = ContextVar("offline_preferred_ids", default=frozenset())
+
+
+def prefers_volume(stem):
+    return stem in _PREFERRED.get() and reader() is not None
+
+
 def _loose(root):
     return os.path.lexists(root / MAP) or os.path.lexists(root / OBJECTS)
 
