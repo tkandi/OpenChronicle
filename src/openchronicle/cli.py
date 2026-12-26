@@ -272,6 +272,8 @@ def _status_payload(
     memory = {"active_files": 0, "dormant_files": 0, "entries": 0}
     timeline = {"blocks": 0, "last_end": None}
     with fts.cursor() as conn:
+        from .session.store import classification_writes
+        pending_writes = classification_writes(conn)
         sess_row = conn.execute(
             "SELECT COUNT(*), SUM(status='reduced'), SUM(status='ended'), SUM(status='failed')"
             " FROM sessions"
@@ -365,6 +367,7 @@ def _status_payload(
             "last_file": capture_buffer["last_file"],
         },
         "sessions": sessions,
+        "classification_writes": pending_writes,
         "memory": memory,
         "timeline": timeline,
         "models": models,
@@ -541,6 +544,10 @@ def status(
     table.add_row("Capture index", "unavailable" if buffer.get("index_only") is None else
                   f"{buffer['indexed']} indexed, {buffer['index_only']} index-only, {buffer['unindexed']} file-only")
 
+    writes = payload["classification_writes"]
+    if writes["operations"]:
+        table.add_row("Unconfirmed writes", f"{writes['operations']} in {writes['sessions']} sessions, "
+                      f"{writes['needs_review']} sessions need review ({writes['untracked']} legacy)")
     sessions = payload["sessions"]
     table.add_row(
         "Sessions",

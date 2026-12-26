@@ -22,6 +22,7 @@ from .. import paths
 
 _HELD_LOCKS = threading.local()
 CLASSIFICATION_PENDING = "classification pending"
+WRITE_RETRY_LIMIT = 3
 
 
 @contextmanager
@@ -71,6 +72,11 @@ CREATE TABLE IF NOT EXISTS classifier_pending_writes (
     batch TEXT NOT NULL,
     operation TEXT NOT NULL,
     PRIMARY KEY(session_id, operation)
+);
+CREATE TABLE IF NOT EXISTS classifier_retry_guard (
+    session_id TEXT PRIMARY KEY,
+    best_remaining INTEGER NOT NULL CHECK(best_remaining > 0),
+    attempts INTEGER NOT NULL CHECK(attempts >= 0)
 );
 """
 
@@ -229,8 +235,62 @@ def set_classified_end(
         ),
     )
 
+    conn.execute(
+        "DELETE FROM classifier_retry_guard WHERE session_id=? AND NOT EXISTS ("
+        "SELECT 1 FROM classifier_pending_writes WHERE session_id=?)",
+        (session_id, session_id),
+    )
+
+
+def classification_writes(conn: sqlite3.Connection) -> dict[str, int]:
+    """Report incomplete operations separately from completed reductions."""
+    rows = conn.execute(
+        "SELECT count(*), s.status, s.last_error, g.attempts, g.best_remaining "
+        "FROM classifier_pending_writes w LEFT JOIN sessions s ON s.id=w.session_id "
+        "LEFT JOIN classifier_retry_guard g ON g.session_id=w.session_id GROUP BY w.session_id"
+    )
+    operations = sessions = review = untracked = 0
+    for count, status, error, attempts, best in rows:
+        operations += count
+        sessions += 1
+        if status == "reduced" and error == CLASSIFICATION_PENDING:
+            if attempts is None:
+                untracked += 1
+                review += 1
+            elif attempts >= WRITE_RETRY_LIMIT and count >= best:
+                review += 1
+    return dict(operations=operations, sessions=sessions, needs_review=review, untracked=untracked)
+
+
+def reserve_classification_retry(conn: sqlite3.Connection, session_id: str) -> bool:
+    """Charge a retry before inference. Call under the session lock.
+
+    Only a drop below the smallest unresolved count earns a new budget. Rewording,
+    more failures and unrelated successes must not prolong an unattended loop.
+    An untracked legacy ledger has no evidence of a safe remaining attempt.
+    """
+    count = conn.execute(
+        "SELECT count(*) FROM classifier_pending_writes WHERE session_id=?", (session_id,),
+    ).fetchone()[0]
+    if not count:
+        return True
+    return conn.execute(
+        "UPDATE classifier_retry_guard SET attempts=CASE WHEN best_remaining>? THEN 1 "
+        "ELSE attempts+1 END, best_remaining=min(best_remaining,?) "
+        "WHERE session_id=? AND (attempts<? OR best_remaining>?)",
+        (count, count, session_id, WRITE_RETRY_LIMIT, count),
+    ).rowcount == 1
+
 
 def mark_classification_pending(conn: sqlite3.Connection, session_id: str, *, next_retry_at: datetime):
+    # New failures only. Opening a database never arms an old unresolved operation.
+    conn.execute(
+        "INSERT INTO classifier_retry_guard(session_id,best_remaining,attempts) "
+        "SELECT w.session_id,count(*),0 FROM classifier_pending_writes w JOIN sessions s "
+        "ON s.id=w.session_id WHERE w.session_id=? AND s.status='reduced' GROUP BY w.session_id "
+        "ON CONFLICT(session_id) DO UPDATE SET best_remaining=excluded.best_remaining, attempts=0 "
+        "WHERE excluded.best_remaining<classifier_retry_guard.best_remaining", (session_id,),
+    )
     conn.execute("UPDATE sessions SET next_retry_at=?, last_error=?, updated_at=? WHERE id=? AND status='reduced'",
                  (next_retry_at.isoformat(), CLASSIFICATION_PENDING, datetime.now().astimezone().isoformat(), session_id))
 
@@ -240,10 +300,15 @@ def next_retry_work(conn: sqlite3.Connection, *, now: datetime) -> SessionRow | 
     row = conn.execute(
         "SELECT * FROM sessions WHERE end_time IS NOT NULL AND ("
         "(status='failed' AND (next_retry_at IS NULL OR next_retry_at<=?)) OR "
-        "(status='reduced' AND last_error=? AND next_retry_at<=?) OR "
+        "(status='reduced' AND last_error=? AND next_retry_at<=? AND ("
+        "NOT EXISTS(SELECT 1 FROM classifier_pending_writes WHERE session_id=sessions.id) OR "
+        "EXISTS(SELECT 1 FROM classifier_retry_guard g WHERE g.session_id=sessions.id AND "
+        "(g.attempts<? OR g.best_remaining>(SELECT count(*) FROM classifier_pending_writes "
+        "WHERE session_id=sessions.id))))) OR "
         "(status='ended' AND updated_at<=?)) "
         "ORDER BY coalesce(next_retry_at,updated_at),start_time LIMIT 1",
-        (now.isoformat(), CLASSIFICATION_PENDING, now.isoformat(), (now-timedelta(minutes=2)).isoformat()),
+        (now.isoformat(), CLASSIFICATION_PENDING, now.isoformat(), WRITE_RETRY_LIMIT,
+         (now-timedelta(minutes=2)).isoformat()),
     ).fetchone()
     return _to_row(row) if row else None
 

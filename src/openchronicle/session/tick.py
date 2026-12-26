@@ -90,6 +90,9 @@ def retry_once(cfg: Config) -> int:
             return 0
         row = fresh
         if row.status == "reduced":
+            with fts.cursor() as conn:
+                if not session_store.reserve_classification_retry(conn, row.id):
+                    return 0
             result = session_reducer.ReduceResult(
                 session_id=row.id, succeeded=True, written=False,
                 start_time=row.start_time, end_time=row.end_time,

@@ -764,6 +764,11 @@ def _run_tool_loop_inner(
                         result = budget.bound_result(result, len(tool_calls))
             if name in _ENTRY_WRITES and "error" in result:
                 _log_write_error(log_session, iteration + 1, name, result)
+                if name == "create" and result.get("error_code") == tools_mod.WriteError.FILE_EXISTS:
+                    result["hint"] = (
+                        "Check that this is the intended file. If so, use append with the same path "
+                        "and identical content. A paraphrase cannot confirm the failed write."
+                    )
             if keys is not None:
                 entry_id = result.get("new_id" if name == "supersede" else "id")
                 if result.get("ok") and "error" not in result and entry_id:

@@ -431,3 +431,161 @@ def test_same_body_does_not_satisfy_a_different_supersede(ac_root, monkeypatch):
     assert not classify(monkeypatch, [replace(two)], [COMMIT]).committed
     assert classify(monkeypatch, [replace(one)], [COMMIT]).committed
     assert len(files.read_file(files.memory_path(PATH)).entries) == 4
+
+# A transport-only failure is not the same thing as a persistent unresolved write.
+def _seed_conflict(monkeypatch, native):
+    cfg = config(native)
+    now = datetime.now().astimezone()
+    start = now.replace(hour=1, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    end = start + timedelta(minutes=12)
+    event = f"event-{start:%Y-%m-%d}.md"
+    monkeypatch.setattr(entries, "_now_iso_minute", lambda: (start+timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M"))
+    with fts.cursor() as db:
+        sessions.insert(db, sessions.SessionRow(id=SID, start_time=start, end_time=end, status="reduced"))
+        entries.append_entry(db, name=event, content="Synthetic summary", tags=[f"sid:{SID}"],
+                             create_description="Session")
+        entries.append_entry(db, name=PATH, content="A different fact", tags=[], create_description="Existing")
+    result = session_reducer.ReduceResult(session_id=SID, succeeded=True, written=True, path=event,
+                                          start_time=start, end_time=end)
+    script(monkeypatch, [create(), create(content="Second"), create(content="Third")], [COMMIT])
+    tick.classify_reduced(cfg, result)
+    return cfg, result
+
+
+def _due():
+    with fts.cursor() as db:
+        db.execute("UPDATE sessions SET next_retry_at=start_time WHERE id=?", (SID,))
+
+
+def _unresolved(db):
+    return set(tuple(row) for row in db.execute(
+        "SELECT batch,operation FROM classifier_pending_writes WHERE session_id=?", (SID,)))
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_stalled_session_is_bounded_without_blocking_following_jobs(ac_root, monkeypatch, native):
+    cfg, reduced = _seed_conflict(monkeypatch, native)
+    with fts.cursor() as db:
+        prior = _unresolved(db)
+        assert len(prior) == 3
+    attempts = []
+    for _ in range(8):
+        _due()
+        script(monkeypatch, [COMMIT])
+        attempts.append(tick.retry_once(cfg))
+    assert attempts == [1, 1, 1, 0, 0, 0, 0, 0]
+    now = datetime.now().astimezone()
+    with fts.cursor() as db:
+        assert _unresolved(db) == prior
+        row = sessions.get_by_id(db, SID)
+        assert not row.classified_end and row.last_error == sessions.CLASSIFICATION_PENDING
+        assert sessions.next_retry_work(db, now=now+timedelta(days=100)) is None
+        if native:
+            assert not db.execute("SELECT 1 FROM classifier_batches").fetchone()
+        sessions.insert(db, sessions.SessionRow(id="other", start_time=now-timedelta(minutes=7),
+                                                end_time=now-timedelta(minutes=4), status="failed"))
+        assert sessions.next_retry_work(db, now=now).id == "other"
+    monkeypatch.setattr(session_reducer, "reduce_session", lambda *a, **kw: session_reducer.ReduceResult(
+        session_id=kw["session_id"], succeeded=False, written=False))
+    assert tick.retry_once(cfg) == 1
+    # A verified correction still works without resetting or discarding the ledger.
+    script(monkeypatch, [append(), append("Second"), append("Third")], [COMMIT])
+    tick.classify_reduced(cfg, reduced)
+    with fts.cursor() as db:
+        assert not _unresolved(db)
+        assert sessions.get_by_id(db, SID).classified_end == reduced.end_time
+    check_entry()
+
+
+def test_untracked_existing_failures_are_visible_without_replay(ac_root, monkeypatch):
+    from openchronicle import cli
+    cfg, _ = _seed_conflict(monkeypatch, True)
+    _due()
+    with fts.cursor() as db:
+        prior = _unresolved(db)
+        db.execute("DROP TABLE IF EXISTS classifier_retry_guard")
+    calls = script(monkeypatch, [COMMIT])
+    assert tick.retry_once(cfg) == 0 and not calls
+    with fts.cursor() as db:
+        assert set(_unresolved(db)) == prior
+        assert len(prior) == 3
+    status = cli._status_payload(cfg, model_checks=False)["classification_writes"]
+    assert status == {"operations": 3, "sessions": 1, "needs_review": 1, "untracked": 1}
+    assert all(x not in json.dumps(status) for x in (SID, PATH, FACT))
+
+
+def test_retry_only_resets_on_verified_progress(ac_root, monkeypatch):
+    cfg, _ = _seed_conflict(monkeypatch, True)
+    for _ in range(2):
+        _due()
+        script(monkeypatch, [COMMIT])
+        assert tick.retry_once(cfg) == 1
+    _due()
+    script(monkeypatch, [append()], [COMMIT])
+    assert tick.retry_once(cfg) == 1
+    with fts.cursor() as db:
+        assert len(_unresolved(db)) == 2
+    for _ in range(3):
+        _due()
+        script(monkeypatch, [append("Unrelated fact")], [COMMIT])
+        assert tick.retry_once(cfg) == 1
+    _due()
+    assert tick.retry_once(cfg) == 0
+    check_entry()
+
+
+def test_crash_after_claim_does_not_reset_budget(ac_root, monkeypatch):
+    cfg, _ = _seed_conflict(monkeypatch, False)
+    def crash(*args, **kwargs):
+        raise RuntimeError('simulated process stop')
+    monkeypatch.setattr(tick, "classify_reduced", crash)
+    for _ in range(3):
+        _due()
+        with pytest.raises(RuntimeError, match='simulated process stop'):
+            tick.retry_once(cfg)
+    _due()
+    assert tick.retry_once(cfg) == 0
+    with fts.cursor() as db:
+        assert len(_unresolved(db)) == 3
+        assert not sessions.get_by_id(db, SID).classified_end
+
+def test_guidance_keeps_body_and_file_identity(ac_root, monkeypatch):
+    with fts.cursor() as db:
+        entries.append_entry(db, name=PATH, content="Initial", tags=[], create_description="Existing")
+    calls = script(monkeypatch, [create()], [append()], [COMMIT])
+    with fts.cursor() as db:
+        result = classifier._run_tool_loop(config(), db, session_id=SID, event_daily_path="event-test.md",
+                                           context="Synthetic project activity")
+        assert result.committed and not _unresolved(db)
+    warning = json.loads(calls[1])
+    assert warning["error_code"] == "file_exists" and "identical content" in warning["hint"]
+    assert FACT not in calls[1] and PATH not in calls[1]
+    check_entry()
+
+
+def test_growing_unconfirmed_set_does_not_buy_more_attempts(ac_root, monkeypatch):
+    cfg, _ = _seed_conflict(monkeypatch, True)
+    for i in range(3):
+        _due()
+        script(monkeypatch, [create(content=f"Different {i}")], [COMMIT])
+        assert tick.retry_once(cfg) == 1
+    _due()
+    assert tick.retry_once(cfg) == 0
+    with fts.cursor() as db:
+        assert len(_unresolved(db)) == 6
+        assert sessions.classification_writes(db)["needs_review"] == 1
+        assert not sessions.reserve_classification_retry(db, SID)
+        assert not sessions.get_by_id(db, SID).classified_end
+
+
+def test_no_unconfirmed_operations_leave_normal_retry_untouched(ac_root, monkeypatch):
+    cfg = config()
+    start = datetime.now().astimezone() - timedelta(minutes=11)
+    with fts.cursor() as db:
+        sessions.insert(db, sessions.SessionRow(id=SID, start_time=start, end_time=start+timedelta(minutes=4),
+                                                status="reduced"))
+        sessions.mark_classification_pending(db, SID, next_retry_at=start)
+        assert sessions.classification_writes(db)["operations"] == 0
+    assert tick.retry_once(cfg) == 1
+    with fts.cursor() as db:
+        assert sessions.get_by_id(db, SID).classified_end == start+timedelta(minutes=4)
