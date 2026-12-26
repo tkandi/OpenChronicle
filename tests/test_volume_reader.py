@@ -91,3 +91,61 @@ def test_interruption_and_frame_authentication(recovery_set, monkeypatch):
     monkeypatch.setattr(transfer, "_read", lambda f, n: read(f, n)[:-1] + b"!" + b"?")
     with pytest.raises(library.Unavailable):
         vault.read(next(iter(values)))
+
+
+def test_pinned_generation_crash_rebuild_and_fast_open(ac_root, recovery_set, monkeypatch):
+    from openchronicle.capture import volume_index as index
+    values, key, folder, pin = recovery_set
+    src = [(folder, pin)]
+    vault = Volumes(src, key)
+    with monkeypatch.context() as scope:
+        def interrupt(*args):
+            raise OSError("disk full")
+        scope.setattr(library, "_publish", interrupt)
+        with pytest.raises(OSError):
+            index.publish(ac_root, vault)
+    revision = index.publish(ac_root, vault)
+    path = ac_root / ".volume-index" / revision
+    inode = path.stat().st_ino
+    assert all(k.encode() not in path.read_bytes() for k in values)
+    assert key not in path.read_bytes()
+    assert index.publish(ac_root, vault) == revision and path.stat().st_ino == inode
+    with monkeypatch.context() as scope:
+        scope.setattr(hashlib, "file_digest", lambda *_: pytest.fail("bulk rescan"))
+        opened = index.reopen(ac_root, src, key, revision)
+        assert {k: opened.read(k) for k in values} == values
+        with pytest.raises(ValueError):
+            index.publish(ac_root, opened)
+    with pytest.raises(ValueError):
+        index.reopen(ac_root, src, key, "../unsafe")
+    with pytest.raises(library.Unavailable):
+        index.reopen(ac_root, [(folder, "0"*64)], key, revision)
+    path.write_bytes(b"not the approved generation")
+    with pytest.raises(library.Unavailable):
+        index.reopen(ac_root, src, key, revision)
+    with pytest.raises(library.Unavailable):
+        index.publish(ac_root, vault)
+    path.rename(path.with_suffix(".retained"))
+    assert index.publish(ac_root, Volumes(src, key)) == revision
+    assert path.with_suffix(".retained").exists()
+    (ac_root / ".pid").touch()
+    with pytest.raises(ValueError):
+        index.reopen(ac_root, src, key, revision)
+
+
+def test_fast_open_authenticates_selected_frame(ac_root, recovery_set):
+    from openchronicle.capture import volume_index as index
+    values, key, folder, pin = recovery_set
+    src = [(folder, pin)]
+    vault = Volumes(src, key)
+    revision = index.publish(ac_root, vault)
+    part = folder / "000000.ocv"
+    raw = part.read_bytes()
+    part.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    reopened = index.reopen(ac_root, src, key, revision)
+    last = max(reopened.records, key=lambda k: reopened.records[k].offset)
+    with pytest.raises(library.Unavailable):
+        reopened.read(last)
+    with pytest.raises(library.Unavailable):
+        Volumes(src, key)
+    assert reopened.read(min(reopened.records)) == values[min(reopened.records)]

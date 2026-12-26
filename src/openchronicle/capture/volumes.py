@@ -61,7 +61,7 @@ class Entry:
     row: tuple  # original sha256, original length, packed length, original mtime_ns
 
 
-def _entries(folder, pin, cipher, stop):
+def _entries(folder, pin, cipher, stop, exhaustive):
     manifest = folder / "volumes.oc"
     version = _signature(manifest)
     _require(28 < version[2] <= 16 << 20)
@@ -78,8 +78,9 @@ def _entries(folder, pin, cipher, stop):
         stamp = _signature(path)
         _require(32 < stamp[2] <= library.MAX_BYTES + (2 << 20))
         with _checked(path, stamp) as stream:
-            _require(hashlib.file_digest(stream, "sha256").hexdigest() == digest)
-            stream.seek(0)
+            if exhaustive:
+                _require(hashlib.file_digest(stream, "sha256").hexdigest() == digest)
+                stream.seek(0)
             length = transfer._INDEX.unpack(transfer._read(stream, 4))[0]
             _require(28 < length <= 1 << 20)
             header = transfer._read(stream, length)
@@ -102,15 +103,16 @@ def _entries(folder, pin, cipher, stop):
 class Volumes:
     """Build entirely from independently pinned manifests. No hot files or exports."""
 
-    def __init__(self, media, key: bytes, *, stop=None):
+    def __init__(self, media, key: bytes, *, stop=None, expected_revision=None):
         try:
+            self.exhaustive = expected_revision is None
             self._cipher = transfer._key(key)
             records = {}
             pins = []
             for folder, pin in media:
                 _require(_SHA.fullmatch(pin) and pin not in pins)
                 pins.append(pin)
-                for stem, entry in _entries(Path(folder), pin, self._cipher, stop):
+                for stem, entry in _entries(Path(folder), pin, self._cipher, stop, self.exhaustive):
                     _require(stem not in records)
                     records[stem] = entry
             _require(bool(records))
@@ -118,10 +120,22 @@ class Volumes:
             self.pins = tuple(pins)
             self.parts = frozenset(x.part for x in records.values())
             self.check()
+            self.revision = hashlib.sha256(self.descriptor()).hexdigest()
+            _require(self.exhaustive or self.revision == expected_revision)
         except InterruptedError:
             raise
         except _ERRORS:
             raise library.Unavailable("encrypted set could not be verified") from None
+
+    def descriptor(self) -> bytes:
+        """Rebuildable commitment. Export no file names, keys, or plaintext."""
+        entries = hashlib.sha256()
+        for stem, item in sorted(self.records.items()):
+            row = [stem, item.part.binding.hex(), item.offset, item.number, item.row]
+            entries.update(json.dumps(row, separators=(",", ":")).encode() + b"\n")
+        return json.dumps(dict(schema=1, pins=self.pins, volumes=len(self.parts),
+                               records=len(self.records), digest=entries.hexdigest()),
+                          sort_keys=True, separators=(",", ":")).encode()
 
     def check(self):
         try:
