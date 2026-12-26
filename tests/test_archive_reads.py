@@ -74,3 +74,18 @@ def test_ambiguous_hot_copy_never_wins(cold):
         with pytest.raises(ValueError):
             catalog.backfill(db, cold)
     assert captures.read_recent_capture(at=TS)["availability"] == "unverified"
+
+
+def test_archived_timeline_and_outage(cold, ac_root):
+    from datetime import datetime, timedelta
+
+    from openchronicle.timeline import aggregator
+
+    start = datetime.fromisoformat(TS)
+    with fts.cursor() as db:
+        paths = aggregator.CaptureIndex(db).between(start, start + timedelta(minutes=1))
+    assert paths == [cold]
+    assert aggregator._load_captures(paths)[0][1] == capture()
+    library.object_path(ac_root, cold.stem).unlink()
+    with pytest.raises(ValueError):
+        aggregator._load_captures(paths)

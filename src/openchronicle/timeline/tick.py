@@ -73,7 +73,7 @@ def _scan_windows(cfg: Config, stopping: Event | None = None) -> int:
         step = timedelta(minutes=window_minutes)
         produced = 0
         initial_cursor = cursor
-        capture_index = aggregator.CaptureIndex()
+        capture_index = aggregator.CaptureIndex(conn)
         try:
             while cursor + step <= current_floor and (stopping is None or not stopping.is_set()):
                 window_start = cursor

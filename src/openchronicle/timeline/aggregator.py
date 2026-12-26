@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Event
 
 from .. import content_privacy, paths
+from ..capture import catalog, library
 from ..capture.ax_models import ax_tree_to_markdown
 from ..config import Config
 from ..logger import get
@@ -90,20 +91,30 @@ def _stem_to_dt(stem: str) -> datetime | None:
 class CaptureIndex:
     """One directory snapshot per tick, queried in timestamp order."""
 
-    def __init__(self) -> None:
+    def __init__(self, conn=None) -> None:
+        self.conn = conn
+        self._refresh()
+
+    def _refresh(self) -> None:
         buf = paths.capture_buffer_dir()
-        records = []
-        if buf.exists():
-            for p in buf.iterdir():
-                if p.suffix == ".json" and p.is_file():
-                    stamp = _stem_to_dt(p.stem)
-                    if stamp is not None:
-                        records.append((stamp, p))
-        records.sort()
+        if buf.is_symlink():
+            raise ValueError("unsafe capture buffer")
+        self.change = buf.stat().st_mtime_ns if buf.exists() else None
+        ids = library.directory()
+        if self.conn is not None:
+            # A missing original must not turn a nonempty window into an empty one.
+            ids.update(row[0] for row in self.conn.execute("SELECT id FROM captures"))
+        if self.change is not None:
+            ids.update(p.stem for p in buf.iterdir() if p.suffix == ".json" and p.is_file())
+        records = sorted((stamp, buf / (stem + ".json")) for stem in ids
+                         if (stamp := _stem_to_dt(stem)) is not None)
         self.times = [stamp for stamp, _ in records]
         self.files = [p for _, p in records]
 
     def between(self, start: datetime, end: datetime) -> list[Path]:
+        buf = paths.capture_buffer_dir()
+        if self.change != (buf.stat().st_mtime_ns if buf.exists() else None):
+            self._refresh()
         return self.files[bisect_left(self.times, start):bisect_left(self.times, end)]
 
 
@@ -112,25 +123,18 @@ def captures_in_window(start: datetime, end: datetime) -> list[Path]:
 
 
 def _load_captures(capture_files: list[Path]) -> list[tuple[Path, dict]]:
-    """Parse every capture JSON once. Files that fail to read/parse are dropped.
-
-    The window is small (≤30 files) so the entire parsed list stays cheap to
-    pass around; the win is avoiding a second ``json.loads`` per file when
-    ``_heuristic_entries`` runs after the LLM returns no usable output.
-    """
-    parsed: list[tuple[Path, dict]] = []
+    """A partial read must not produce a successful block or advance the cursor."""
+    parsed = []
     for p in capture_files:
-        # read_bytes() + json.loads handles BOM/encoding sniffing; read_text()
-        # would raise UnicodeDecodeError (a ValueError, not OSError) on a
-        # mis-encoded file and crash the aggregator instead of dropping it.
         try:
-            data = json.loads(p.read_bytes())
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("timeline: failed to load capture %s: %s", p.name, exc)
-            continue
-        if not isinstance(data, dict):
-            logger.warning("timeline: capture %s is not a JSON object", p.name)
-            continue
+            if p.parent == paths.capture_buffer_dir():
+                data = catalog.read(p)
+            else:
+                data = json.loads(p.read_bytes())
+                if not isinstance(data, dict):
+                    raise ValueError("invalid source")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            raise ValueError("timeline input unavailable or invalid") from None
         parsed.append((p, data))
     return parsed
 
@@ -330,7 +334,7 @@ def produce_block_for_window(
         return None
 
     capture_files = (capture_index.between(start, end) if capture_index is not None
-                     else captures_in_window(start, end))
+                     else CaptureIndex(conn).between(start, end))
     if not capture_files:
         logger.debug(
             "timeline: window %s → %s has 0 captures, skipping",
@@ -343,9 +347,6 @@ def produce_block_for_window(
     parsed = _load_captures(capture_files)
     if content_privacy.enabled(cfg):
         parsed = [(p, content_privacy.sanitize_capture(data, cfg)) for p, data in parsed]
-    # Use len(parsed) — capture_count must match what the LLM actually sees
-    # and what _heuristic_entries can group; len(capture_files) overcounts
-    # whenever _load_captures drops a corrupt or non-dict file.
     capture_count = len(parsed)
     if cfg.model_for("timeline").llama_cpp:
         if not parsed:
