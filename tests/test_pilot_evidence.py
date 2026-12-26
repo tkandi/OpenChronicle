@@ -118,6 +118,7 @@ def pilot(ac_root, monkeypatch):
         capture_ms=1, search_ms=1)
     options = dict(queue_digest=pin, now=now, trace=trace, daily_high=2 << 30, staging=1 << 20,
                    other=3 << 30, busy=lambda: False, stop=Event())
+    options["checkpoint"] = volume_pilot.baseline(ac_root, vault, batch, queue_digest=pin, now=now)
     return volume_pilot, vault, batch, options, medium
 
 
@@ -146,7 +147,7 @@ def test_selector_idempotence_restart_and_keyless_rollback(ac_root, pilot):
     assert catalog.read(path)["visible_text"] == "alpha"
 
 
-@pytest.mark.parametrize("fault", ["short", "recent", "busy", "space", "interrupt",
+@pytest.mark.parametrize("fault", ["short", "stale", "revision", "recent", "busy", "space", "interrupt",
                                   "new_pending", "drained", "postcommit"])
 def test_no_unsafe_switch(ac_root, pilot, monkeypatch, fault):
     from dataclasses import replace
@@ -156,8 +157,13 @@ def test_no_unsafe_switch(ac_root, pilot, monkeypatch, fault):
     raw = catalog.locate(NAME).read_bytes()
     if fault == "short":
         options["trace"] = replace(options["trace"], shadow=False)
+    elif fault == "stale":
+        options["now"] += 300
+    elif fault == "revision":
+        execute(ac_root / evidence.PENDING, "UPDATE state SET value=2 WHERE key='generation'")
     elif fault == "recent":
         options["now"] -= 30*86400
+        options["trace"] = replace(options["trace"], through=options["now"])
     elif fault == "busy":
         options["busy"] = lambda: True
     elif fault == "space":

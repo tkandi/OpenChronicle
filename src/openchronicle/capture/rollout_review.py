@@ -26,6 +26,7 @@ class Window:
 @dataclass(frozen=True)
 class Review:
     elapsed: int
+    through: int
     day: bool
     shadow: bool
     fortnight: bool
@@ -69,7 +70,7 @@ def review(windows, *, start, now, capture_ms, search_ms):
     if now - cursor >= WINDOW or cursor == start:
         flags.add("stale")
     elapsed = cursor - start
-    return Review(elapsed, not flags and elapsed >= DAY, not flags and elapsed >= 3 * DAY,
+    return Review(elapsed, cursor, not flags and elapsed >= DAY, not flags and elapsed >= 3 * DAY,
                   not flags and elapsed >= 14 * DAY, tuple(sorted(flags)))
 
 

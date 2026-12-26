@@ -52,7 +52,14 @@ def _ticket(root, vault, approved, queue_digest, now):
     return offline._set_digest([1, vault.revision, state["token"], rows]).encode()
 
 
-def activate(root, vault, approved, *, queue_digest, trace, now, daily_high, staging, other,
+def baseline(root, vault, approved, *, queue_digest, now):
+    """Pin the reviewed source versions and guards before observation starts."""
+    _slot(root)
+    with processing_lock("capture retention"):
+        return _ticket(root, vault, dict(approved), queue_digest, now).decode()
+
+
+def activate(root, vault, approved, *, queue_digest, trace, checkpoint, now, daily_high, staging, other,
              busy, stop: Event):
     """Commit a selector only. Always retain every hot byte for immediate rollback."""
     slot = _slot(root)
@@ -66,10 +73,14 @@ def activate(root, vault, approved, *, queue_digest, trace, now, daily_high, sta
 
     def ticket():
         resources()
-        return _ticket(root, vault, approved, queue_digest, now)
+        proof = _ticket(root, vault, approved, queue_digest, now)
+        if proof.decode() != checkpoint:
+            raise ValueError("selection differs from shadow baseline")
+        return proof
 
     if (not isinstance(trace, rollout_review.Review) or not trace.shadow or trace.reasons
-            or trace.elapsed < 3 * observations.DAY or not vault.exhaustive):
+            or trace.elapsed < 3 * observations.DAY or not 0 <= now - trace.through < rollout_review.WINDOW
+            or not vault.exhaustive):
         raise ValueError("missing full verification or shadow window")
     with processing_lock("capture retention"):
         proof = ticket()
