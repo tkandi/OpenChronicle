@@ -257,6 +257,7 @@ def _status_payload(
     from . import content_privacy, pipeline_health
     pid = _read_pid()
     paused = paths.paused_flag().exists()
+    from .capture import capacity
     capture_buffer = _capture_buffer_status()
     last_ts = capture_buffer["timestamp"]
     last_app = capture_buffer["app"]
@@ -357,6 +358,7 @@ def _status_payload(
             "app": last_app,
             "file": capture_buffer["last_file"],
         },
+        "capacity": capacity.latest(),
         "buffer": {
             **{k: capture_buffer.get(k) for k in ("indexed", "index_only", "unindexed", "hot", "archived")},
             "count": capture_buffer["count"],
@@ -519,7 +521,12 @@ def status(
     buffer = payload["buffer"]
     last_file = buffer["last_file"] or "(none)"
     table.add_row("Buffer", f"{buffer['count']} files, last: {last_file}")
-    table.add_row("Capture index", "unavailable" if buffer.get("indexed") is None else
+    if buffer.get("archived") is None or buffer.get("archived"):
+        table.add_row("Archive", "unavailable" if buffer.get("archived") is None else
+                      f"{buffer['hot']} hot, {buffer['archived']} archived (may overlap)")
+    if capacity := payload.get("capacity"):
+        table.add_row("Free space", f"{capacity['free']/1024**3:.1f} GiB ({capacity['level']})")
+    table.add_row("Capture index", "unavailable" if buffer.get("index_only") is None else
                   f"{buffer['indexed']} indexed, {buffer['index_only']} index-only, {buffer['unindexed']} file-only")
 
     sessions = payload["sessions"]

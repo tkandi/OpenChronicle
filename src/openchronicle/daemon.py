@@ -133,6 +133,8 @@ async def _run(cfg: Config, *, capture_only: bool = False) -> None:
             )
         )
         if not capture_only:
+            from .capture import capacity
+            tasks.append(asyncio.create_task(capacity.run_forever(), name="capture-capacity"))
             for stage in ("timeline", "reducer", "classifier", "compact"):
                 model = cfg.model_for(stage)
                 if model.llama_cpp:
