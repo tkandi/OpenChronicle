@@ -49,3 +49,29 @@ def test_missing_cold_last_does_not_overwrite_same_instant(ac_root, monkeypatch)
     hit = captures.read_recent_capture(at="2026-02-03T02:11:12Z", include_screenshot=True)
     assert hit["file_stem"] == first.stem and hit["screenshot_b64"] == "A"
     assert cli._capture_buffer_status()["app"] == "A"
+
+
+def test_nearest_time_reads_one_body_without_enumerating_every_hit(ac_root, monkeypatch):
+    selected = [write("A", f"2026-02-03T10:11:{i:02d}+08:00") for i in range(24)]
+    loaded = []
+    load = captures._load_capture
+
+    def counted(p):
+        loaded.append(p)
+        return load(p)
+
+    monkeypatch.setattr(captures, "_load_capture", counted)
+    hit = captures.read_recent_capture(at="2026-02-03T10:11:14+08:00")
+    assert hit["file_stem"] == selected[14].stem
+    assert loaded == [selected[14]]
+
+
+def test_large_folder_exact_spelling_check(ac_root, monkeypatch):
+    import sys
+    from pathlib import Path
+
+    path = write("A")
+    if sys.platform == "darwin":
+        monkeypatch.setattr(Path, "iterdir", lambda *_: (_ for _ in ()).throw(AssertionError()))
+    assert captures.read_recent_capture(file_stem=path.stem)["file_stem"] == path.stem
+    assert captures.read_recent_capture(file_stem=path.stem.lower()) is None

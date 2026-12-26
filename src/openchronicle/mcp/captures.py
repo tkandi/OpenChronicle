@@ -121,6 +121,19 @@ def _format_response(
     return out
 
 
+def _exact_spelling(path):
+    # An APFS lookup can succeed with a different case. Ask the descriptor for
+    # its actual name rather than enumerating every historical capture.
+    import os
+    import sys
+    if sys.platform == "darwin":
+        import fcntl
+        with path.open("rb") as stream:
+            name = fcntl.fcntl(stream.fileno(), fcntl.F_GETPATH, bytes(1024))
+        return os.path.basename(os.fsdecode(name.split(b"\0", 1)[0])) == path.name
+    return any(item.name == path.name for item in path.parent.iterdir())
+
+
 def _exact(stem, app_name, window_title_substring, include_screenshot):
     from ..capture import catalog
     from ..session.store import processing_lock
@@ -129,7 +142,7 @@ def _exact(stem, app_name, window_title_substring, include_screenshot):
         row = conn.execute("SELECT * FROM captures WHERE id=?", (stem,)).fetchone()
         try:
             path = catalog.locate(stem)
-            if path.exists() and not any(p.name == path.name for p in path.parent.iterdir()):
+            if path.exists() and not _exact_spelling(path):
                 return None  # case-insensitive volume, not the requested id
             data = catalog.read(path)
             if row and row["timestamp"] != data["timestamp"]:
@@ -196,41 +209,29 @@ def read_recent_capture(
 
     target: datetime | None = _parse_at(at) if at else None
 
-    # Sort by real instants across offsets. Never scan the maintenance archive.
-    stems = sorted(((stamp, p) for p in library.sources()
-                    if (stamp := _parse_stem(p.stem)) is not None),
-                   reverse=target is None)
+    stamped = ((stamp, p) for p in library.sources()
+               if (stamp := _parse_stem(p.stem)) is not None)
+    if target is None:
+        choices = sorted(stamped, reverse=True)
+    else:
+        # Rank by elapsed time first. A successful filtered hit ends the read.
+        def distance(item):
+            return abs((target - item[0]).total_seconds())
+        choices = sorted((item for item in stamped if distance(item) <= max_age_minutes * 60),
+                         key=lambda item: (distance(item), *item))
 
-    best: tuple[float, Path, dict[str, Any]] | None = None
     unavailable = None
-
-    for ts, path in stems:
-        if target is not None:
-            delta = abs((ts - target).total_seconds())
-            if delta > max_age_minutes * 60:
-                # With no ordering guarantee across timezones we can't short-
-                # circuit, but the buffer is small enough post-cleanup that
-                # a full pass is cheap.
-                continue
+    for ts, path in choices:
+        if unavailable is not None and ts != target:
+            return unavailable
         data = _load_capture(path)
         if data is None:
             if target == ts and unavailable is None and library.active():
                 unavailable = _exact(path.stem, app_name, window_title_substring, False)
             continue
-        if not _matches(data, app_name, window_title_substring):
-            continue
-        if target is None:
+        if _matches(data, app_name, window_title_substring):
             return _format_response(path, data, include_screenshot)
-        delta = abs((ts - target).total_seconds())
-        if best is None or delta < best[0]:
-            best = (delta, path, data)
-
-    if unavailable is not None and (best is None or best[0] > 0):
-        return unavailable
-    if best is None:
-        return None
-    _, path, data = best
-    return _format_response(path, data, include_screenshot)
+    return unavailable
 
 
 # ─── search_captures + current_context (FTS-backed) ───────────────────────
