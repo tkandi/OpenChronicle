@@ -295,3 +295,65 @@ def test_resumable_comparison_on_pressure_and_interruption(recovery_set, ac_root
     source.write_bytes(b"broken")
     with pytest.raises(ValueError):
         run()
+
+
+def test_mixed_restore_preserves_new_writes_and_both_versions(ac_root, monkeypatch, recovery_set):
+    from types import SimpleNamespace
+    from openchronicle.capture import layout_restore as lr
+
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    root = _switch_copy(ac_root, monkeypatch)
+    extra = scheduler._write_capture({"timestamp": "2026-03-04T00:00:00Z", "visible_text": "new"})
+    values[extra.stem] = extra.read_bytes()
+    target = root.parent / "restored"
+    target.mkdir(mode=0o700)
+    (target / ".offline-copy").write_bytes(b"isolated-v1\n")
+    buf = target / "capture-buffer"
+    buf.mkdir()
+    (buf / "increment.json").write_bytes(b"keep")
+    (target / "index.db").write_bytes(b"current checkpoint")
+    conflict = buf / (next(iter(values)) + ".json")
+    conflict.write_bytes(b"another version")
+    monkeypatch.setattr(lr.shutil, "disk_usage", lambda _: SimpleNamespace(free=135 << 30))
+    hashes = {k: hashlib.sha256(v).hexdigest() for k, v in values.items()}
+    with library.volume_view(root, vault):
+        with pytest.raises(ValueError):
+            lr.restore(root, root, hashes, daily_high=0, other=0)
+        with pytest.raises(ValueError):
+            lr.restore(root, target, hashes, daily_high=20 << 30, other=0)
+        with monkeypatch.context() as scope:
+            publish = library._publish
+            def interrupt(path, data, modified):
+                publish(path, data, modified)
+                raise OSError("power interruption")
+            scope.setattr(library, "_publish", interrupt)
+            with pytest.raises(OSError):
+                lr.restore(root, target, hashes, daily_high=0, other=0)
+        assert lr.restore(root, target, hashes, daily_high=0, other=0) == lr.Result(3, 0, 1)
+        assert lr.restore(root, target, hashes, daily_high=0, other=0) == lr.Result(0, 3, 1)
+    saved, = (target / ".restore-conflicts").iterdir()
+    assert saved.read_bytes() == values[conflict.stem]
+    assert conflict.read_bytes() == b"another version"
+    assert (buf / "increment.json").read_bytes() == b"keep"
+    assert (buf / extra.name).read_bytes() == values[extra.stem]
+    assert (target / "index.db").read_bytes() == b"current checkpoint"
+
+
+def test_clone_may_not_replace_cold_read(ac_root, monkeypatch, recovery_set):
+    from types import SimpleNamespace
+    from openchronicle.capture import layout_restore as lr
+
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    root = _switch_copy(ac_root, monkeypatch)
+    target = root.parent / "third"
+    target.mkdir(mode=0o700)
+    (target / ".offline-copy").write_bytes(b"isolated-v1\n")
+    monkeypatch.setattr(lr.shutil, "disk_usage", lambda _: SimpleNamespace(free=135 << 30))
+    hashes = {k: hashlib.sha256(v).hexdigest() for k, v in values.items()}
+    with library.volume_view(root, vault):
+        (folder / "000000.ocv").rename(folder / "offline")
+        with pytest.raises(library.Unavailable):
+            lr.restore(root, target, hashes, daily_high=0, other=0, retained=ac_root)
+        assert not list((target / "capture-buffer").iterdir())
