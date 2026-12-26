@@ -357,3 +357,42 @@ def test_clone_may_not_replace_cold_read(ac_root, monkeypatch, recovery_set):
         with pytest.raises(library.Unavailable):
             lr.restore(root, target, hashes, daily_high=0, other=0, retained=ac_root)
         assert not list((target / "capture-buffer").iterdir())
+
+
+def test_encrypted_mcp_obeys_image_and_detection_policy(ac_root, recovery_set, monkeypatch):
+    import asyncio
+
+    from openchronicle import content_privacy, paths
+    from openchronicle.config import CaptureConfig, Config
+    from openchronicle.mcp import server
+
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    root = _switch_copy(ac_root, monkeypatch)
+    stem = next(iter(values))
+    request = dict(file_stem=stem, include_screenshot=True)
+    with library.volume_view(root, vault):
+        plain = server.build_server(Config())
+        response = str(asyncio.run(plain.call_tool("read_recent_capture", request)))
+        assert "example" in response and "B"*80 in response
+        cfg = Config(capture=CaptureConfig(content_privacy_enabled=True))
+        paths.config_file().write_text("[capture]\ncontent_privacy_enabled = true\n")
+
+        def detect(data, timeout, cfg=None):
+            text = data["text"]
+            pos = text.find("example")
+            spans = [] if pos < 0 else [dict(start=pos, end=pos+7, label="private_person")]
+            return dict(ok=True, spans=spans, sha256=hashlib.sha256(text.encode()).hexdigest())
+
+        monkeypatch.setattr(content_privacy, "_rpc", detect)
+        client = server.build_server(cfg)
+        filtered = str(asyncio.run(client.call_tool("read_recent_capture", request)))
+        assert "images_omitted" in filtered and "filtered" in filtered and "archive" in filtered
+        assert "example" not in filtered and "A"*80 not in filtered and "B"*80 not in filtered
+
+        def offline(*args, **kwargs):
+            raise content_privacy.PrivacyBlocked("blocked")
+
+        monkeypatch.setattr(content_privacy, "_rpc", offline)
+        failed = str(asyncio.run(client.call_tool("read_recent_capture", request)))
+        assert "retryable" in failed and "example" not in failed and "B"*80 not in failed
