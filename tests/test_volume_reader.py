@@ -240,3 +240,19 @@ def test_prohibit_implicit_activation_and_conflicts(recovery_set, ac_root, monke
         with pytest.raises(library.Unavailable):
             library.directory()
     assert not library.active()
+
+
+def test_checkpoint_shadow_compares_real_bytes(recovery_set, ac_root):
+    from openchronicle.capture import catalog, hot_window
+    values, key, folder, pin = recovery_set
+    vault = Volumes([(folder, pin)], key)
+    parts = {k: hot_window.Original(hashlib.sha256(raw).hexdigest(), len(raw),
+                                    catalog.locate(k).stat().st_mtime_ns) for k, raw in values.items()}
+    assert hot_window.compare(vault, parts, values, Event()) == hot_window.compare(
+        vault, parts, list(values), Event())
+    p = catalog.locate(next(iter(parts)))
+    s = p.stat()
+    p.write_bytes(b"a"*s.st_size)
+    os.utime(p, ns=(s.st_atime_ns, s.st_mtime_ns))
+    with pytest.raises(ValueError, match="shadow mismatch"):
+        hot_window.compare(vault, parts, values, Event())
