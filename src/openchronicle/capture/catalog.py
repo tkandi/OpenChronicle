@@ -102,9 +102,8 @@ def read(path):
             row = library.record(path.stem)
             if row is not None and hashlib.sha256(raw).hexdigest() != row[0]:
                 raise ValueError("conflicting original")
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError("invalid capture")
+    from . import wire
+    data = wire.decode(raw)
     expected = _stem_to_dt(path.stem)
     actual = datetime.fromisoformat(data["timestamp"])
     if expected is not None and actual != expected:

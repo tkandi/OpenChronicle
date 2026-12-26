@@ -468,13 +468,16 @@ def _persist(path: Path, out: dict[str, Any]) -> Path:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
-        with os.fdopen(fd, "w") as stream:
-            stream.write(json.dumps(out, ensure_ascii=False))
+        with os.fdopen(fd, "wb") as stream:
+            from . import wire
+            stream.write(wire.encode(out))
             stream.flush()
             os.fsync(stream.fileno())
         os.link(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+    from . import catalog
+    catalog._sync(path.parent)
     _index_capture(path.stem, out)
     meta = out.get("window_meta") or {}
     logger.info(
@@ -683,8 +686,8 @@ class _CaptureRunner:
                         (meta.get("title") or "")[:60],
                     )
                     return
+                self._last_capture_path = _write_capture(out)
                 self._last_fingerprint = fingerprint
-                _write_capture(out)
                 if self._pre_capture_hook is not None and trigger is not None:
                     try:
                         self._pre_capture_hook(out.get("trigger") or {})
