@@ -81,6 +81,13 @@ def test_two_volumes_restore_without_source(ac_root, sealed, tmp_path, monkeypat
     monkeypatch.setattr(library, "MAX_ITEMS", 1)
     digest = offline.export_set(ac_root, medium, key)
     monkeypatch.setenv("OPENCHRONICLE_ROOT", str(tmp_path / "absent"))
+    from openchronicle.capture import recover_set
+    work = tmp_path / "verify"
+    work.mkdir(mode=0o700)
+    assert recover_set.verify(medium, work, key, digest) == 2
+    assert not list(work.iterdir())
+    with pytest.raises(ValueError):
+        recover_set.verify(medium, work, key, "0"*64)
     out = tmp_path / "out"
     assert offline.restore_set(medium, out, key, digest) == 2
     assert [p.read_bytes() for p in files] == [(out / "capture-buffer" / p.name).read_bytes() for p in files]
